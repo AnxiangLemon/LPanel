@@ -8,7 +8,7 @@
 - 面板自己大约占 20 MB 内存。面板重启、升级或崩溃，正在运行的程序都不受影响。
 - 已经在运行、不想让面板动的程序（例如 Redis），可以设为“只看不动”：只看状态和日志，不启停、不改配置。
 
-[添加普通网站](#添加一个普通网站) · [发布和回退](#平滑更新) · [升级面板](#升级面板) · [设计说明](docs/README.md) · [开发与测试](docs/dev-notes.md)
+[添加普通网站](#添加一个普通网站) · [发布和回退](#平滑更新) · [升级面板](#升级面板)
 
 ## 快速开始（Windows）
 
@@ -145,7 +145,7 @@ start_timeout = 60
 drain_timeout = 30
 ```
 
-如果程序使用环境变量，可将 `args` 一行换为 `env = { PORT = "{{port}}" }`。手写配置请显式填写 `[project.health]`，省略时发布只会检查端口。需要检查响应内容、写入停止文件或传递数据标识时，参见[进阶接入示例](docs/README.md#9-接入示例)。
+如果程序使用环境变量，可将 `args` 一行换为 `env = { PORT = "{{port}}" }`。手写配置请显式填写 `[project.health]`，省略时发布只会检查端口。需要检查响应内容、写入停止文件或传递数据标识时，可在网页表单的「健康检查」「停止方式」和「平滑更新」中设置。
 
 ### 和 Nginx 一起用
 
@@ -225,7 +225,7 @@ Linux 服务使用 `sudo /opt/lpanel/LPanel service stop` 和 `sudo /opt/lpanel/
 
 ## 构建
 
-从源码构建使用 Go 1.27 和 Node.js 22.12 或更高版本。构建脚本先编译网页，再把网页嵌入面板。脚本不执行测试，测试命令见[开发笔记](docs/dev-notes.md#构建与测试)。
+从源码构建使用 Go 1.27 和 Node.js 22.12 或更高版本。构建脚本先编译网页，再把网页嵌入面板。脚本不执行测试，测试先运行 `npm ci --prefix web`，再运行 `npm test --prefix web` 和 `go test ./...`。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -Version 0.0.1
