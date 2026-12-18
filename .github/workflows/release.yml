@@ -59,9 +59,9 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "LPanel $GITHUB_REF_NAME" --generate-notes \
-            --notes "LPanel 是用于管理单台服务器上多个程序的轻量面板，支持进程守护、日志查看和 HTTP 网站平滑更新。
+            --notes "LPanel is a lightweight panel for the programs on one server: process supervision, logs, and zero-downtime updates for HTTP websites.
 
-          Windows x64 请下载 windows-amd64.zip。Linux x64 请选择 linux-amd64.tar.gz，ARM64 请选择 linux-arm64.tar.gz。解压后即可使用，无需安装 Docker 或 Node.js。
+          Windows x64: download windows-amd64.zip. Linux x64: linux-amd64.tar.gz; ARM64: linux-arm64.tar.gz. Unpack and run, no Docker or Node.js needed.
 
-          [安装与使用说明]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md) · SHA256SUMS.txt 可用于核对下载文件。" \
+          [Guide]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md) · [中文说明]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.zh-CN.md) · Verify downloads with SHA256SUMS.txt." \
             LPanel-*.zip LPanel-*.tar.gz SHA256SUMS.txt

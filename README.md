@@ -1,35 +1,72 @@
+<div align="center">
+
 # LPanel
 
-在服务器上运行一个程序，就能用电脑或手机浏览器管理这台机器上的其他程序，包括自动守护、查看日志和占用、远程启停以及网站平滑更新。
+**A single-file panel for running the programs on one server — supervise, watch and update them from any browser.**
 
-从 [GitHub Releases 下载最新版](https://github.com/AnxiangLemon/LPanel/releases/latest)。按服务器系统和架构选择带有 `windows-amd64`、`linux-amd64` 或 `linux-arm64` 的压缩包，解压后运行。`SHA256SUMS.txt` 列出了各压缩包的校验值。
+[![Release](https://img.shields.io/github/v/release/AnxiangLemon/LPanel?label=release)](https://github.com/AnxiangLemon/LPanel/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Platforms](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x64%20%7C%20Linux%20ARM64-lightgrey)
 
-- 每个平台只需一个程序文件。Windows x64 选 `LPanel.exe`，Linux x64 选 `LPanel`，Linux ARM64 选 `LPanel-arm64`。运行面板无需 Docker、数据库、Nginx 或 Node.js。
-- 面板自己大约占 20 MB 内存。面板重启、升级或崩溃，正在运行的程序都不受影响。
-- 已经在运行、不想让面板动的程序（例如 Redis），可以设为“只看不动”：只看状态和日志，不启停、不改配置。
+**English** · [简体中文](README.zh-CN.md)
 
-[添加普通网站](#添加一个普通网站) · [发布和回退](#平滑更新) · [升级面板](#升级面板)
+</div>
 
-## 快速开始（Windows）
+---
 
-1. 新建一个目录，例如 `D:\LPanel`，把 `LPanel.exe` 放进去。
-2. 运行 `LPanel.exe`。第一次运行会在同目录生成 `config.toml`。
-3. 在**服务器本机**的浏览器打开 `http://127.0.0.1:17880`，设置管理员密码（至少 6 个字符）。
-   也可以在服务器上运行 `LPanel.exe passwd` 设置。
-4. 点「添加项目」，按场景选择普通程序、普通网站、网站平滑更新或只查看已有程序。工作目录留空时默认使用程序所在目录。
+Run one program on your server, then open a browser on your computer or phone to manage the other programs on that machine: keep them running, read their logs and resource usage, start and stop them remotely, and update websites without dropping requests.
 
-需要开机自动启动时，先退出手动运行的面板，再以管理员身份打开 PowerShell，依次运行以下命令。
+## Highlights
+
+- **One file per platform.** No Docker, database, Nginx or Node.js needed to run the panel.
+- **Light.** The panel itself uses about 20 MB of memory.
+- **Out of the way.** Restarting, upgrading or crashing the panel never stops the programs it manages.
+- **Zero-downtime website updates.** Start the new version beside the old one, check it, switch traffic, then let the old one finish its requests.
+- **Watch-only mode.** For programs managed elsewhere (Redis, for example): see status and logs without the panel ever starting, stopping or reconfiguring them.
+
+> [!NOTE]
+> The web interface is in Chinese, with English subtitles on each section. This guide gives the Chinese label followed by its meaning, for example **添加项目** (Add project).
+
+## Contents
+
+- [Download](#download)
+- [Quick start: Windows](#quick-start-windows) · [Quick start: Linux](#quick-start-linux)
+- [What's in the folder](#whats-in-the-folder)
+- [Management modes](#management-modes)
+- [Adding a website](#adding-a-website)
+- [Zero-downtime updates](#zero-downtime-updates) · [Using it behind Nginx](#using-it-behind-nginx)
+- [Remote access](#remote-access) · [Upgrading the panel](#upgrading-the-panel)
+- [FAQ](#faq) · [Building from source](#building-from-source) · [Test results](#test-results)
+
+## Download
+
+Get the latest version from [GitHub Releases](https://github.com/AnxiangLemon/LPanel/releases/latest). Pick the archive for your server, unpack it and run the program inside. `SHA256SUMS.txt` lists the checksum of every archive.
+
+| Server | Archive | Program |
+|---|---|---|
+| Windows x64 | `…-windows-amd64.zip` | `LPanel.exe` |
+| Linux x64 | `…-linux-amd64.tar.gz` | `LPanel` |
+| Linux ARM64 | `…-linux-arm64.tar.gz` | `LPanel-arm64` |
+
+## Quick start: Windows
+
+1. Create a folder such as `D:\LPanel` and put `LPanel.exe` in it.
+2. Run `LPanel.exe`. The first run creates `config.toml` in the same folder.
+3. In a browser **on the server itself**, open `http://127.0.0.1:17880` and set an administrator password (at least 6 characters). You can also run `LPanel.exe passwd` on the server.
+4. Click **添加项目** (Add project) and choose a preset: a plain program, a website, a website with zero-downtime updates, or watch an existing program. Leave the working folder empty to use the program's own folder.
+
+To start the panel with Windows, quit the panel if you started it by hand, then run these in PowerShell as administrator:
 
 ```powershell
 D:\LPanel\LPanel.exe service install
 D:\LPanel\LPanel.exe service start
 ```
 
-这会注册两个服务：`LPanel`（开机启动、崩溃后自动恢复）和 `LPanelGate`（流量入口，由面板按需启动）。以服务运行时，被管理的程序以 SYSTEM 账号运行。
+This registers two services: `LPanel` (starts at boot, recovers after a crash) and `LPanelGate` (the traffic gate, started by the panel when needed). Under the service, managed programs run as the SYSTEM account.
 
-## 快速开始（Linux，以 Ubuntu 为例）
+## Quick start: Linux
 
-以下命令适用于使用 systemd 的 x64 服务器。ARM64 服务器将第一行的 `sudo cp LPanel /opt/lpanel/` 换为 `sudo cp LPanel-arm64 /opt/lpanel/LPanel`，其余命令相同。
+For an x64 server with systemd (Ubuntu shown). On ARM64, replace `sudo cp LPanel /opt/lpanel/` in the first line with `sudo cp LPanel-arm64 /opt/lpanel/LPanel`.
 
 ```sh
 sudo mkdir -p /opt/lpanel && sudo cp LPanel /opt/lpanel/ && sudo chmod +x /opt/lpanel/LPanel
@@ -38,97 +75,94 @@ sudo /opt/lpanel/LPanel passwd
 sudo /opt/lpanel/LPanel service start
 ```
 
-默认管理地址为 `http://127.0.0.1:17880`。从其他电脑管理时，先配置[远程访问](#远程访问)。面板服务使用 `KillMode=process`，停止或重启面板时，已经启动的项目继续运行。安装脚本生成的 systemd 服务默认以 root 运行。
+The panel listens on `http://127.0.0.1:17880`. To manage it from another computer, set up [remote access](#remote-access) first. The service uses `KillMode=process`, so projects keep running when the panel stops or restarts. The generated systemd service runs as root.
 
-## 目录里有什么
+## What's in the folder
 
-| 路径 | 内容 |
+| Path | Contents |
 |---|---|
-| `LPanel.exe` 或 `LPanel` | 当前平台的面板程序 |
-| `config.toml` | 监听地址、远程权限、证书、可信代理、日志大小。只能手动修改，改完重启面板生效 |
-| `projects.toml` | 项目登记，网页保存时会同时留一份 `.bak` |
-| `data\` | 密码、登录会话、运行状态、操作记录。只有管理员和当前账号能打开 |
-| `logs\` | 各项目的控制台输出、面板和流量入口自己的日志 |
-| `releases\` | 启用平滑更新的项目的各个版本，默认保留 3 份 |
-| `bin\` | 流量入口的独立副本，升级面板时不会被占用 |
+| `LPanel.exe` / `LPanel` | The panel for this platform |
+| `config.toml` | Listen address, remote permissions, certificate, trusted proxies, log sizes. Edited by hand only; restart the panel to apply |
+| `projects.toml` | The registered projects. Saving from the web page also keeps a `.bak` |
+| `data/` | Password, sessions, run state and the audit log. Readable only by administrators and the current account |
+| `logs/` | Console output of each project, plus the panel's and gate's own logs |
+| `releases/` | Versions of projects that use zero-downtime updates; the last 3 are kept |
+| `bin/` | A separate copy of the gate, so upgrading the panel never finds it in use |
 
-移除项目时，程序文件、日志和已上传的版本都会保留。
+Removing a project keeps its program files, logs and uploaded versions.
 
-## 三种管理方式
+## Management modes
 
-| 方式 | 适合 | 面板会做什么 |
+| Mode | For | What the panel does |
 |---|---|---|
-| 守护 | 需要一直运行的服务 | 意外退出后自动重启：1 秒起翻倍，最长 60 秒；连续失败 10 次后改为每 5 分钟试一次 |
-| 手动 | 偶尔运行的程序 | 由你启动和停止，退出后不重启 |
-| 只看不动 | 已经由别人管理的程序，如 Redis | 只检查端口或网页、读取占用和日志 |
+| **Guard** (守护) | Services that must stay up | Restarts them when they exit: after 1 s, doubling up to 60 s; after 10 failures in a row, every 5 minutes |
+| **Manual** (手动) | Programs you run now and then | You start and stop them; no restart on exit |
+| **Watch only** (只看不动) | Programs managed by something else, such as Redis | Only checks the port or a page, and reads usage and logs |
 
-几条固定规则：
+A few fixed rules:
 
-- 你手动停止的项目，重启面板或服务器后仍保持停止。
-- 健康检查失败只提示，不自动重启。
-- 正常停止时，面板发送 Ctrl+C（Linux 为 SIGTERM）或写入停止文件，超时后由你决定是否强制结束。还没有接收流量就检查失败或被取消的候选程序，收到退出通知 15 秒后仍未退出时，面板会强制清理。
-- 端口被别的程序占用时不启动。能识别占用者时，面板会显示进程号。
+- A project you stopped stays stopped after the panel or the server restarts.
+- A failed health check is reported, never acted on.
+- To stop a program, the panel sends Ctrl+C (SIGTERM on Linux) or writes a stop file; if it does not exit in time, you decide whether to force it. A candidate version that failed its checks or was cancelled before taking traffic is forced to exit 15 seconds after being asked.
+- A program is not started while another process holds its port. When the panel can tell which process that is, it shows the PID.
 
-## 添加一个普通网站
+## Adding a website
 
-网站需要有自己的启动程序。Windows 和 Linux 使用同一张表单，在「添加项目」中选择一种方式。
+The website needs its own program to start it. Windows and Linux use the same form; under **添加项目** (Add project) choose one of:
 
-- **普通网站**适合只能运行一份、端口固定或暂时不需要平滑更新的程序。填写程序路径和它实际使用的端口即可。
-- **网站 · 平滑更新**适合能在不同端口同时运行两份的程序。填写访客使用的固定端口，再选择程序支持的端口设置方式。第一次接入前，先让出这个固定端口，接入时可能短暂中断。
+- **普通网站** (Website) — for programs that can only run once, use a fixed port, or do not need zero-downtime updates yet. Enter the program path and the port it really uses.
+- **网站 · 平滑更新** (Website with zero-downtime updates) — for programs that can run twice at once on different ports. Enter the fixed port visitors use, then choose how the program is told its port. Free that fixed port before switching an existing site over; expect a brief interruption.
 
-例如 Windows 上填写 `D:\apps\site.exe`，Linux 上填写 `/opt/site/site`。名称会自动填好，工作目录默认使用程序所在目录。添加后点「启动」。
+For example, enter `D:\apps\site.exe` on Windows or `/opt/site/site` on Linux. The name is filled in for you and the working folder defaults to the program's folder. Click **启动** (Start) when done.
 
-| 平时怎么启动网站 | 「程序端口」选哪一项 |
+| How the site is normally started | Choose under **程序端口** (Program port) |
 |---|---|
-| 启动时加 `--port=8080` | 使用 --port 参数 |
-| 程序从环境变量 `PORT` 读取端口 | 使用 PORT 环境变量 |
-| 使用其他参数或变量 | 自行填写。例如在「启动设置」的环境变量中写 `APP_PORT={{port}}` |
+| With `--port=8080` | 使用 --port 参数 (the `--port` argument) |
+| Reads the port from the `PORT` variable | 使用 PORT 环境变量 (the `PORT` variable) |
+| Some other argument or variable | Enter it yourself, e.g. `APP_PORT={{port}}` under the launch settings' environment |
 
-面板会把 `{{port}}` 换成本次实际分配的内部端口。访问端口填 8080 时，默认建议 8081 和 8082。请确认这两个端口空闲。平滑更新的访问端口默认仅允许本机访问，需要其他电脑直连时再勾选「允许其他电脑访问这个端口」。
+The panel replaces `{{port}}` with the internal port picked for that run. For a public port of 8080 it suggests 8081 and 8082; make sure both are free. The public port of a zero-downtime site accepts only local connections by default; tick **允许其他电脑访问这个端口** (Allow other computers to reach this port) if others must connect to it directly.
 
-两种网站默认都访问首页 `/`，期望返回 HTTP 200。首页会跳转、需要登录或不能反映启动状态时，请把「检查页面」改为程序提供的就绪路径，例如 `/ready`。面板不会自动跟随跳转。需要其他状态码时可展开「健康检查」修改。
+Both kinds of website are checked by requesting `/` and expecting HTTP 200. If the home page redirects, needs a login or does not reflect readiness, set **检查页面** (Check page) to a readiness path the program offers, such as `/ready`. Redirects are not followed. Other status codes can be set under **健康检查** (Health).
 
-**已有项目不会自动改变检查方式。** 仅检查端口时，即使网站返回 503 也可能被判为可用。启用了平滑更新的旧项目可在「设置」点「改用网页检查」，核对路径后保存。运行中的项目需要重启一次才能应用新设置，请安排在访问较少时操作。
+> [!IMPORTANT]
+> **Existing projects keep their check.** A port-only check can pass even while the site answers 503. For an older project with zero-downtime updates, click **改用网页检查** (Use a page check) in its settings, confirm the path and save. A running project applies the change after its next restart; do that when traffic is low.
 
-## 平滑更新
+## Zero-downtime updates
 
-### 如何发布
+### Releasing a version
 
-1. 打开项目的「更新」页，核对服务器系统和处理器架构。选择一个程序文件或 ZIP，填写可选的版本说明后点「上传」。ZIP 中的主程序应与项目中登记的程序同名，放在压缩包根目录或唯一的顶层文件夹中。
-2. 上传完成后，在版本列表点「切换到这个版本」。上传同一份文件会复用已有版本。**上传本身不会切换正在运行的网站。**
-3. 查看切换进度。需要回退时，选中曾用版本，点「回退到这个版本」。项目已停止时，选择版本会直接启动它。
+1. Open the project's **更新** (Update) page and check the server's OS and architecture. Choose a program file or a ZIP, add an optional note and click **上传** (Upload). In a ZIP, the main program must have the same name as the registered one and sit at the root or in a single top-level folder.
+2. When the upload is done, click **切换到这个版本** (Switch to this version) in the version list. Uploading the same file again reuses the existing version. **Uploading alone never switches the running site.**
+3. Follow the switch. To roll back, pick an earlier version and click **回退到这个版本** (Roll back to this version). If the project is stopped, picking a version starts it.
 
-### 切换期间会发生什么
+### What happens during a switch
 
-启用后，客户端访问的端口（例如 8080）由流量入口监听，程序在两个内部端口（例如 8081、8082）之间轮换：
+The port clients use (for example 8080) is held by the traffic gate, while the program alternates between two internal ports (for example 8081 and 8082):
 
-1. 新版在空闲端口启动，旧版继续服务。
-2. 新版要在启动时限内（默认 60 秒）连续 3 次通过就绪检查。配置了数据标识时，还会核对新旧两版的标识。
-3. 新请求切到新版。使用默认的网页检查地址时，面板会再从固定端口确认确实由新版响应。
-4. 旧版处理完手上的 HTTP 请求或达到等待时限后，面板通知它正常退出。
+1. The new version starts on the free port; the old one keeps serving.
+2. The new version must pass the readiness check 3 times in a row within the start limit (60 s by default). If a data marker is configured, the markers of both versions are compared too.
+3. New requests go to the new version. With the default page check, the panel then confirms through the public port that the new version is the one answering.
+4. Once the old version has finished its HTTP requests, or the wait limit is reached, the panel asks it to exit.
 
-切换前检查失败，旧版继续服务。切换后复核失败，面板尝试把新请求切回仍在运行的旧版。切回成功后，新版也有时间处理已接收的请求。
+If a check fails before the switch, the old version simply keeps serving. If the confirmation after the switch fails, the panel sends new requests back to the old version, which is still running, and the new one still gets time to finish what it accepted.
 
-**有大文件上传、下载时**，在「设置 → 平滑更新 → 等待请求完成」选择 30 秒（默认）、2 分钟、5 分钟，或输入 1 到 3600 秒。两个方向的切换共用这个时限。请求提前完成就提前通知程序退出，超时仍可能中断。新版启动慢时，单独调整「高级选项 → 新版启动时限」。只改这两个时限无需重启网站，从下一次更新起使用。
+- **Large uploads or downloads:** under **设置 → 平滑更新 → 等待请求完成** (Settings → Rollout → Wait for requests) pick 30 s (default), 2 min or 5 min, or enter 1–3600 s. Both directions of a switch share this limit. A version is asked to exit as soon as its requests finish; longer requests may still be cut off. For slow-starting versions, change **高级选项 → 新版启动时限** (Advanced → Start limit) instead. Neither change needs a restart; both apply from the next update.
+- **Check the platform before uploading.** The **更新** (Update) page shows Windows or Linux, x64 or ARM64. The panel reads the program header on first import, upload, reuse and switch, and refuses a program built for another OS or a clearly incompatible architecture. Older versions without a recorded platform can still be chosen and are checked before switching. Scripts, 32-bit compatibility layers, runtimes and other dependencies are only proven by actually starting and passing the readiness check.
+- A version waiting to exit holds its internal port; the next update can start once it is gone. If the panel cannot tell where traffic goes, it keeps both processes and pauses releases: check the gate and process permissions, then restart the panel.
+- The 3 most recent versions are kept, unused uploads included. The current version, the previous one and any file still in use are kept on top of that. A rollback swaps the program only — configuration and databases stay as they are.
+- Your site handles its own login state, static-asset compatibility, database migrations and de-duplication of background jobs. Long-lived connections such as WebSockets may drop; the application reconnects and catches up.
 
-**上传前先看服务器平台**。在「更新」页核对 Windows 或 Linux、x64 或 ARM64。单文件和 ZIP 都以实际主程序为准。首次导入、上传、复用和切换时，面板都会检查程序文件头。系统不符或处理器架构明确不兼容时会拒绝使用。旧版本没有平台记录也可以选，切换前会重新检查。脚本、32 位兼容运行环境、运行库和外部依赖是否可用，仍以实际启动和就绪检查为准。
+### Example configuration
 
-待退出版本会占用内部端口，退出后才能再次更新。如果面板无法确认流量去向，会保留两个进程并暂停发布。请先检查流量入口和进程权限，再重启面板核对。
-
-默认保留最近 3 份版本，尚未使用的上传也会占名额。当前版本、上一版和仍在使用的文件会额外保留。回退只更换程序，配置和数据库仍保持原状。旧面板保存的历史版本若缺少部署时间且已不是上一版，按钮可能显示「切换到这个版本」。
-
-网站需要自行处理登录状态、静态资源兼容、数据库迁移和后台任务去重。WebSocket 等长连接可能中断，重连及消息补偿由应用处理。
-
-### 接入示例
-
-用网页添加项目时可以跳过本节。手工编辑 `projects.toml` 后需要重启面板。以下示例假设网站支持 `--port` 参数，首页无需登录并返回 200。
+Skip this if you add projects from the web page. After editing `projects.toml` by hand, restart the panel. This example assumes the site accepts `--port` and its home page returns 200 without a login.
 
 ```toml
 [[project]]
 id = "site"
-name = "示例网站"
+name = "Example site"
 mode = "guard"
-exe = '/opt/site/site'              # Windows 改为 'D:\apps\site.exe'
+exe = '/opt/site/site'              # on Windows: 'D:\apps\site.exe'
 args = ["--port={{port}}"]
 port = 8080
 auto_start = true
@@ -145,126 +179,155 @@ start_timeout = 60
 drain_timeout = 30
 ```
 
-如果程序使用环境变量，可将 `args` 一行换为 `env = { PORT = "{{port}}" }`。手写配置请显式填写 `[project.health]`，省略时发布只会检查端口。需要检查响应内容、写入停止文件或传递数据标识时，可在网页表单的「健康检查」「停止方式」和「平滑更新」中设置。
+If the program reads an environment variable, replace the `args` line with `env = { PORT = "{{port}}" }`. Always write `[project.health]` explicitly when editing by hand; without it, releases only check the port. Response-body checks, stop files and data markers can be set in the web form under **健康检查** (Health), **停止方式** (Stop) and **平滑更新** (Rollout).
 
-### 和 Nginx 一起用
+### Using it behind Nginx
 
-域名、HTTPS 和多个站点共用 80/443 仍由 Nginx 处理。LPanel 的流量入口只负责一个端口对一个程序，不要把访问端口填成 Nginx 已经占用的 80 或 443。让 Nginx 转发到入口的访问端口：
+Keep Nginx for domains, HTTPS and sharing ports 80/443 between sites. The LPanel gate maps one port to one program, so do not give a project a public port Nginx already uses. Point Nginx at the project's public port instead:
 
 ```nginx
 location / {
-    proxy_pass http://127.0.0.1:8080;          # 项目的访问端口
+    proxy_pass http://127.0.0.1:8080;          # the project's public port
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
-    proxy_http_version 1.1;                     # 以下三行用于 WebSocket
+    proxy_http_version 1.1;                     # these three lines are for WebSocket
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection "upgrade";
 }
 ```
 
-入口默认信任本机（`127.0.0.1`、`::1`）发来的 `X-Forwarded-For`、`X-Forwarded-Proto`、`X-Forwarded-Host` 和 `Forwarded`，在 `X-Forwarded-For` 末尾追加代理自己的地址后交给网站。网站取该头中最后一个不属于代理的地址，即是访客 IP。其他来源带的这些头会被替换成入口实际看到的地址和协议，防止访客伪造。
+By default the gate trusts `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host` and `Forwarded` from the local machine (`127.0.0.1`, `::1`). It appends the proxy's own address to `X-Forwarded-For` before passing the request on, so the visitor is the last address in that header that is not a proxy. From any other source these headers are replaced with what the gate actually sees, so visitors cannot forge them.
 
-Nginx 在另一台机器上时，在 `config.toml` 中加上它的地址，然后重启面板：
+If Nginx runs on another machine, add its address to `config.toml` and restart the panel:
 
 ```toml
 [gate]
-trusted_proxies = ["127.0.0.1", "::1", "10.0.0.5"]   # 填 [] 表示都不信任
+trusted_proxies = ["127.0.0.1", "::1", "10.0.0.5"]   # [] trusts nobody
 ```
 
-面板重启后会把新列表交给正在运行的入口，不中断访问。若「设置」页提示入口版本落后，旧入口还不认识这项设置，需要先重启流量入口。本机若运行着 frp 等内网穿透并直接转发到访问端口，外部访客也会显示为本机，此时应把 `trusted_proxies` 改为 `[]`，或让穿透改为转发到 Nginx。
+The restarted panel hands the new list to the running gate without interrupting traffic. If the settings page says the gate is out of date, restart the gate first — an older gate does not know this setting.
 
-## 远程访问
+> [!WARNING]
+> If a tunnel such as frp runs on the same machine and forwards straight to the public port, outside visitors also appear to come from the local machine. In that case set `trusted_proxies = []`, or have the tunnel forward to Nginx instead.
 
-默认只允许本机打开。需要从其他电脑或手机访问时，修改 `config.toml` 后重启面板（项目不受影响）：
+## Remote access
+
+By default the panel only accepts connections from the server itself. To use it from another computer or phone, edit `config.toml` and restart the panel (projects keep running):
 
 ```toml
 [web]
-listen = "0.0.0.0:17880"           # 监听所有网卡
-allow_ips = ["192.168.1.0/24"]     # 只允许这些来源，留空不限制
-allow_remote_changes = false       # 远程是否可以添加项目、改启动命令、上传版本
-tls_cert = ""                      # 填写证书和私钥路径后启用 HTTPS
+listen = "0.0.0.0:17880"           # listen on all interfaces
+allow_ips = ["192.168.1.0/24"]     # allowed sources; empty means any
+allow_remote_changes = false       # may remote users add projects, change commands, upload versions?
+tls_cert = ""                      # certificate and key paths enable HTTPS
 tls_key = ""
 ```
 
-`allow_remote_changes = false` 时，远程仍可以启动、停止、重启、看日志，以及在已上传的版本之间切换。HTTP 不加密，建议只在内网或 VPN 中远程使用。
+With `allow_remote_changes = false`, remote users can still start, stop and restart projects, read logs, and switch between versions already uploaded.
 
-## 升级面板
+> [!CAUTION]
+> Plain HTTP is not encrypted. Use remote access only on a private network or VPN, or configure `tls_cert` and `tls_key`. With remote changes on, the panel password is enough to run any program on the server.
 
-先停止面板，保留原目录的配置和数据，只替换面板程序文件，再启动面板。项目和流量入口继续运行，面板启动后自动接管。Windows 服务可用以下命令停止面板。
+## Upgrading the panel
+
+Stop the panel, replace only the program file — keep the configuration and data in the folder — and start it again. Projects and the gate keep running, and the panel takes them over when it starts.
 
 ```powershell
 D:\LPanel\LPanel.exe service stop
-```
-
-替换文件后：
-
-```powershell
+# replace LPanel.exe, then:
 D:\LPanel\LPanel.exe service start
 ```
 
-只改了 `config.toml` 时，不用停两次，直接：
+If only `config.toml` changed, one command is enough:
 
 ```powershell
 D:\LPanel\LPanel.exe service restart
 ```
 
-Linux 服务使用 `sudo /opt/lpanel/LPanel service stop` 和 `sudo /opt/lpanel/LPanel service start`。替换后确认新文件仍有执行权限。
+On Linux use `sudo /opt/lpanel/LPanel service stop` and `sudo /opt/lpanel/LPanel service start`, and make sure the new file is still executable.
 
-流量入口独立运行。若「设置」页提示入口版本落后，在访问较少时点「重启流量入口」。重启会短暂中断访问，已有连接也可能断开。
+The gate runs on its own. If the settings page says it is out of date, click **重启流量入口** (Restart gate) when traffic is low. This briefly interrupts access and may drop open connections.
 
-## 常见问题
+## FAQ
 
-- **忘记密码**：在服务器上运行 `LPanel passwd`，所有已登录的浏览器都需要重新登录。
-- **项目反复重启**：在“日志”页查看控制台输出。列表上会显示退出代码和下次重试时间。
-- **显示“待确认”** 时，先确认进程身份、运行权限和流量入口的状态。面板会保留无法确认的进程。
-- **日志里搜不到旧内容** 时，注意搜索范围是文件末尾最多 64 MiB，最多返回最近 1000 条匹配。更早的内容可以下载后查看。日志读取失败可在原页面重试。
-- **不要让两个工具同时守护同一个程序**（例如计划任务和 LPanel），否则会重复启动。
-- 删除服务：`LPanel service uninstall`，正在运行的项目程序不受影响。如果流量入口服务正在运行，会提示加 `--force`：卸载会停掉入口，启用平滑更新的项目对外端口会中断，直到再次启动面板。
-- 面板被强制结束或断电时，没传完的上传文件会在下次启动时自动清理。
+<details>
+<summary><b>I forgot the password</b></summary>
 
-## 构建
+Run `LPanel passwd` on the server. Every signed-in browser has to sign in again.
+</details>
 
-从源码构建使用 Go 1.27 和 Node.js 22.12 或更高版本。构建脚本先编译网页，再把网页嵌入面板。脚本不执行测试，测试先运行 `npm ci --prefix web`，再运行 `npm test --prefix web` 和 `go test ./...`。
+<details>
+<summary><b>A project keeps restarting</b></summary>
+
+Read its console output on the **日志** (Logs) page. The project list shows the exit code and the time of the next attempt.
+</details>
+
+<details>
+<summary><b>A project shows “待确认” (Unconfirmed)</b></summary>
+
+Check the process identity, its permissions and the state of the gate. The panel never kills a process it cannot identify.
+</details>
+
+<details>
+<summary><b>Log search does not find older lines</b></summary>
+
+Search covers at most the last 64 MiB of a file and returns the latest 1000 matches. Download the log for anything older. If reading fails, retry on the same page.
+</details>
+
+<details>
+<summary><b>Removing the services</b></summary>
+
+Run `LPanel service uninstall`; running projects are not affected. If the gate service is running you will be asked to add `--force`: that stops the gate, and the public ports of zero-downtime projects stay down until the panel starts again.
+</details>
+
+- Never let two tools supervise the same program (for example Task Scheduler and LPanel), or it will be started twice.
+- Uploads interrupted by a forced stop or power loss are cleaned up at the next start.
+
+## Building from source
+
+Requires Go 1.27 and Node.js 22.12 or later. The build script compiles the web page, then embeds it into the panel.
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -Version 0.0.1
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -Version 0.0.2
 ```
 
-Ubuntu 上用 `sh scripts/build.sh 0.0.1`。产物在 `build/` 目录，分别为 `LPanel.exe`（Windows）和 `LPanel`（Linux）。
+On Ubuntu: `sh scripts/build.sh 0.0.2`. Output goes to `build/`: `LPanel.exe` (Windows) and `LPanel` (Linux). For Linux ARM64 add `-Arm64` on Windows, or use `ARM64=1 sh scripts/build.sh 0.0.2` on Ubuntu, to also get `LPanel-arm64`.
 
-需要 Linux ARM64 版本时，Windows 上加 `-Arm64`，Ubuntu 上用 `ARM64=1 sh scripts/build.sh 0.0.1`，会多出 `LPanel-arm64`。
+The build scripts do not run tests. To test:
 
-## 验证情况
+```sh
+npm ci --prefix web
+npm test --prefix web
+go test ./...
+```
 
-2026-12-18 在 Windows x64 和 WSL2 Ubuntu 24.04 x64 上验证了普通网站发布、首页 503 拒绝切换、回退时保留进行中的下载、版本保护与平台检查。Windows 另通过 Go 竞争检测。Linux ARM64 只做了交叉编译。浏览器用模拟接口验证了旧配置保存、日志切换和失败重试。
+## Test results
 
-以下是 2026-12-17 的历史实测记录。实际速度与中断时间取决于运行环境。
+On 2026-12-18, Windows x64 and WSL2 Ubuntu 24.04 x64 were used to verify website releases, refusal to switch on a 503 home page, downloads kept alive during rollback, version protection and platform checks. Windows also passed the Go race detector. Linux ARM64 was only cross-compiled.
 
-| 场景 | 结果 |
+Measured on 2026-12-17; real speed and interruption times depend on the environment.
+
+| Scenario | Result |
 |---|---|
-| 自动化测试（Windows，含竞争检测；Ubuntu 24.04） | 全部通过 |
-| 真实的 HTTP/WebSocket 业务程序在压测下连续切换 20 次 | 31.3 万个请求，0 失败，最慢 70 毫秒，每次约 3.5 秒 |
-| 新版连到了另一个数据库 | 新版自己拒绝启动，旧版继续服务，0 失败 |
-| 更新进行到一半时面板被强制结束 | 重启后自动撤回，15 万个请求 0 失败 |
-| 压测中升级面板（停止、替换、启动） | 0 失败，业务程序没有重启 |
-| 压测中强制结束流量入口 | 面板立即拉起，中断约 0.14 秒 |
-| Ubuntu systemd 服务停止、启动、卸载 | 项目继续运行，重启后接管同一进程 |
-| 网页：电脑和手机宽度（浅色界面，日志区可切换深色） | 正常 |
-| 打开日志页时强制结束并重启面板 | 自动续上，网页上的行和文件完全一致，没有重复或缺失 |
-| 演示程序在持续请求下连续切换 19 次 | 2.2 万个请求 0 失败；面板和入口的句柄数、内存都平稳 |
-| 升级面板后在“设置”页重启流量入口 | 入口换成新版本，版本提示消失 |
+| Automated tests (Windows with race detector; Ubuntu 24.04) | All passed |
+| Real HTTP/WebSocket application switched 20 times under load | 313,000 requests, 0 failed, slowest 70 ms, about 3.5 s per switch |
+| New version pointed at a different database | New version refused to start, old one kept serving, 0 failed |
+| Panel killed in the middle of an update | Rolled back after restart, 150,000 requests, 0 failed |
+| Panel upgraded under load (stop, replace, start) | 0 failed, application not restarted |
+| Gate killed under load | Restarted at once, about 0.14 s of interruption |
+| Ubuntu systemd stop, start, uninstall | Projects kept running and were taken over after restart |
+| Panel killed and restarted with the log page open | Log view resumed with no duplicated or missing lines |
+| Demo switched 19 times under constant requests | 22,000 requests, 0 failed; handles and memory of panel and gate stayed flat |
 
-## 上线前请在服务器上实测
+### Before production
 
-开发机上做不了的，正式使用前请在服务器上各做一次：
+Some things cannot be tested on a development machine. Try each once on the real server:
 
-1. **Windows 服务方式**（管理员命令行）：`service install` → `service start` → `service stop` → `service start`。确认：
-   - 停止方式为 `signal` 的项目，在面板里点“重启”能正常优雅退出，其他程序不受影响（服务在 Session 0 中运行，没有桌面）。
-   - 停止面板服务后，项目程序和 `LPanelGate` 仍在运行；再启动后面板接管同一个进程。
-2. **真实业务的 WebSocket**：平滑更新时旧连接会断开，确认客户端能自动重连，重连后业务状态正常。
-3. **长时间运行（24 小时以上）**：在任务管理器“详细信息”里加上“句柄”列，隔几个小时看一次 `LPanel.exe` 和 `LPanel-gate.exe` 的内存和句柄数，应当基本不涨，尤其是多次发布和日志轮转之后。
+1. **Windows service** (administrator prompt): `service install` → `service start` → `service stop` → `service start`. Check that a project with stop method `signal` exits gracefully when restarted from the panel (services run in Session 0 without a desktop), and that projects and `LPanelGate` keep running while the panel service is stopped and are taken over when it starts.
+2. **Your WebSocket clients** reconnect after a zero-downtime update and recover their state.
+3. **24 hours or more of running:** add the Handles column under Task Manager → Details and check the memory and handles of `LPanel.exe` and `LPanel-gate.exe` every few hours. They should stay roughly flat, especially after releases and log rotation.
 
-## 许可
+## License
 
-[MIT](LICENSE)。用到的第三方代码及其许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+[MIT](LICENSE). Third-party code and its licenses are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
