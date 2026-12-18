@@ -1,0 +1,171 @@
+package manager
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"time"
+
+	"lpanel/internal/config"
+	"lpanel/internal/gate"
+	"lpanel/internal/process"
+)
+
+// launch starts the program on the right port. Traffic is let in later, once
+// the health check has confirmed who is answering.
+func (u *unit) launch(t *task) error {
+	u.mu.Lock()
+	cfg := u.cfg
+	u.mu.Unlock()
+	if err := u.waitFor(t, cfg.WaitFor); err != nil {
+		return err
+	}
+	slot, port, exe, release := -1, cfg.Port, cfg.Exe, ""
+	if cfg.Update.Enabled {
+		rel, err := u.ensureRelease(cfg)
+		if err != nil {
+			return err
+		}
+		u.mu.Lock()
+		slot = u.st.Slot & 1
+		u.mu.Unlock()
+		port, exe, release = cfg.Update.Slots[slot], u.exeIn(cfg, rel.ID), rel.ID
+		if err := u.m.ensureGate(); err != nil {
+			return err
+		}
+		if err := u.m.setRoute(t.ctx, gate.Route{ID: cfg.ID, Listen: cfg.Listen(), Block: cfg.Update.Block}); err != nil {
+			return fmt.Errorf("流量入口无法使用端口 %d：%w", cfg.Port, occupied(cfg.Port, err))
+		}
+	} else if err := u.m.dropRoute(t.ctx, cfg.ID); err != nil {
+		return err
+	}
+	if t.ctx.Err() != nil {
+		return errCancelled
+	}
+	p, inst, err := u.spawn(cfg, exe, slot, port, release)
+	if err != nil {
+		return err
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.proc, u.run, u.st.Cur, u.st.Slot = p, cfg, inst, max(slot, 0)
+	u.phase, u.reason, u.overdue, u.routed = Running, "", false, false
+	u.health, u.nextCheck = HealthView{}, time.Time{}
+	if release != "" {
+		u.st.Release = release
+	}
+	go u.watch(p)
+	if err := u.save(); err != nil {
+		// Without a record the next panel could not recognise it.
+		p.Kill()
+		return err
+	}
+	return nil
+}
+
+// occupied explains a failed bind by naming who holds the port.
+func occupied(port int, fallback error) error {
+	if err := portFree(port); err != nil {
+		return err
+	}
+	return fallback
+}
+
+func portFree(port int) error {
+	busy, who := process.Listening(port)
+	if !busy {
+		return nil
+	}
+	if len(who) == 0 {
+		return fmt.Errorf("端口 %d 已被其他程序占用", port)
+	}
+	name := filepath.Base(who[0].Exe)
+	if who[0].Exe == "" {
+		name = "未知程序"
+	}
+	return fmt.Errorf("端口 %d 已被 %s 占用，进程号 %d", port, name, who[0].PID)
+}
+
+func (u *unit) waitFor(t *task, addrs []string) error {
+	for _, a := range addrs {
+		for first := true; ; first = false {
+			c, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(t.ctx, "tcp", a)
+			if err == nil {
+				c.Close()
+				break
+			}
+			if first {
+				u.mu.Lock()
+				u.phase, u.reason, t.can = Waiting, "正在等待 "+a, true
+				u.mu.Unlock()
+				u.m.Changed()
+			}
+			select {
+			case <-t.ctx.Done():
+				return errCancelled
+			case <-time.After(time.Second):
+			}
+		}
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	t.can = false
+	if t.ctx.Err() != nil {
+		return errCancelled
+	}
+	u.phase, u.reason = Starting, ""
+	return nil
+}
+
+// spawn starts one copy of the program with its placeholders filled in.
+func (u *unit) spawn(cfg config.Project, exe string, slot, port int, release string) (*process.Proc, *instance, error) {
+	if port > 0 {
+		if err := portFree(port); err != nil {
+			return nil, nil, err
+		}
+	}
+	id := make([]byte, 16)
+	rand.Read(id)
+	inst := &instance{Port: port, Slot: slot, DeployID: hex.EncodeToString(id), Release: release, Dir: filepath.Dir(exe), StopMethod: cfg.Stop.Method}
+	vars := inst.vars()
+	u.mu.Lock()
+	vars["saved"] = u.st.Saved
+	u.mu.Unlock()
+	args := cfg.Args
+	if vars["saved"] != "" {
+		args = append(args[:len(args):len(args)], cfg.ArgsIfSaved...)
+	}
+	s := process.Spec{Exe: exe, Dir: cfg.Workdir, Log: u.consolePath(cfg)}
+	for _, a := range args {
+		s.Args = append(s.Args, config.Expand(a, vars))
+	}
+	for k, v := range cfg.Env {
+		s.Env = append(s.Env, k+"="+config.Expand(v, vars))
+	}
+	if _, err := os.Stat(cfg.Workdir); err != nil {
+		return nil, nil, fmt.Errorf("工作目录不存在：%s", cfg.Workdir)
+	}
+	p, err := process.Start(s)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil, fmt.Errorf("找不到可执行文件：%s", exe)
+		}
+		return nil, nil, fmt.Errorf("无法启动：%w", err)
+	}
+	inst.Identity = p.Identity
+	if cfg.Stop.Method == "file" {
+		inst.StopFile = filepath.FromSlash(config.Expand(cfg.Stop.File, inst.vars()))
+	}
+	return p, inst, nil
+}
+
+func (u *unit) consolePath(cfg config.Project) string {
+	if cfg.Logs.Discard || cfg.Mode == config.Watch {
+		return ""
+	}
+	return filepath.Join(u.m.Dir, "logs", cfg.ID+".out.log")
+}

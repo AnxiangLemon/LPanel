@@ -1,0 +1,46 @@
+# ---- 构建产物 ----
+/build/
+/LPanel
+/LPanel-arm64
+*.exe
+*.test
+*.out
+*.prof
+coverage.*
+
+# ---- 前端 ----
+node_modules/
+# 构建结果会嵌入程序，不提交；保留占位文件，新克隆的仓库才能直接 go build
+/web/dist/*
+!/web/dist/.gitkeep
+
+# ---- 在仓库目录里直接运行面板时生成的数据 ----
+/config.toml
+/projects.toml*
+/data/
+/logs/
+/bin/
+/releases/
+*.log
+
+# ---- 密钥和证书 ----
+*.pem
+*.key
+*.crt
+*.pfx
+*.p12
+.env
+.env.*
+
+# ---- 本地私有资料：真实业务的接入说明、早期设计稿等，不公开 ----
+/private/
+
+# ---- 编辑器、系统和工具 ----
+/.claude/
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
