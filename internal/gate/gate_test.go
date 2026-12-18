@@ -310,3 +310,52 @@ func TestNoRepeatAndForwardedFor(t *testing.T) {
 		t.Fatalf("status %d, program saw the request %d times", r.StatusCode, hits.Load())
 	}
 }
+
+// Behind a trusted proxy such as Nginx the program must see the visitor, not
+// the proxy; anyone else must not be able to choose those headers.
+func TestTrustedProxy(t *testing.T) {
+	f, ctx := startGate(t, t.TempDir()), context.Background()
+	listen := "127.0.0.1:" + strconv.Itoa(freePort(t))
+	var seen atomic.Value
+	s := app("a", func(w http.ResponseWriter, r *http.Request) {
+		h := r.Header
+		seen.Store(strings.Join([]string{h.Get("X-Forwarded-For"), h.Get("X-Forwarded-Proto"), h.Get("X-Forwarded-Host"), h.Get("Forwarded")}, "|"))
+	})
+	defer s.Close()
+	send := func() string {
+		t.Helper()
+		req, _ := http.NewRequest("GET", "http://"+listen+"/", nil)
+		req.Host = "inner.test"
+		req.Header.Set("X-Forwarded-For", "1.2.3.4")
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set("X-Forwarded-Host", "example.test")
+		req.Header.Set("Forwarded", "for=1.2.3.4;proto=https")
+		r, err := http.DefaultClient.Do(req)
+		if err != nil || r.StatusCode != 200 {
+			t.Fatal(err)
+		}
+		r.Body.Close()
+		return seen.Load().(string)
+	}
+	route := Route{ID: "x", Listen: listen, Target: addr(s), Trust: []string{"10.0.0.0/8", "127.0.0.1"}}
+	if err := f.client.Set(ctx, route); err != nil {
+		t.Fatal(err)
+	}
+	if got := send(); got != "1.2.3.4, 127.0.0.1|https|example.test|for=1.2.3.4;proto=https" {
+		t.Fatal("trusted proxy:", got)
+	}
+	route.Trust = []string{"10.0.0.0/8"}
+	if err := f.client.Set(ctx, route); err != nil {
+		t.Fatal(err)
+	}
+	if got := send(); got != "127.0.0.1|http|inner.test|" {
+		t.Fatal("untrusted source:", got)
+	}
+	route.Trust = []string{"nginx"}
+	if err := f.client.Set(ctx, route); err == nil {
+		t.Fatal("an invalid address must be refused")
+	}
+	if got := send(); got != "127.0.0.1|http|inner.test|" {
+		t.Fatal("a refused change must keep the old trust:", got)
+	}
+}

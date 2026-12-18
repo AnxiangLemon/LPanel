@@ -45,7 +45,7 @@ sudo /opt/lpanel/LPanel service start
 | 路径 | 内容 |
 |---|---|
 | `LPanel.exe` 或 `LPanel` | 当前平台的面板程序 |
-| `config.toml` | 监听地址、远程权限、证书、日志大小。只能手动修改，改完重启面板生效 |
+| `config.toml` | 监听地址、远程权限、证书、可信代理、日志大小。只能手动修改，改完重启面板生效 |
 | `projects.toml` | 项目登记，网页保存时会同时留一份 `.bak` |
 | `data\` | 密码、登录会话、运行状态、操作记录。只有管理员和当前账号能打开 |
 | `logs\` | 各项目的控制台输出、面板和流量入口自己的日志 |
@@ -146,6 +146,33 @@ drain_timeout = 30
 ```
 
 如果程序使用环境变量，可将 `args` 一行换为 `env = { PORT = "{{port}}" }`。手写配置请显式填写 `[project.health]`，省略时发布只会检查端口。需要检查响应内容、写入停止文件或传递数据标识时，参见[进阶接入示例](docs/README.md#9-接入示例)。
+
+### 和 Nginx 一起用
+
+域名、HTTPS 和多个站点共用 80/443 仍由 Nginx 处理。LPanel 的流量入口只负责一个端口对一个程序，不要把访问端口填成 Nginx 已经占用的 80 或 443。让 Nginx 转发到入口的访问端口：
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8080;          # 项目的访问端口
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_http_version 1.1;                     # 以下三行用于 WebSocket
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+}
+```
+
+入口默认信任本机（`127.0.0.1`、`::1`）发来的 `X-Forwarded-For`、`X-Forwarded-Proto`、`X-Forwarded-Host` 和 `Forwarded`，在 `X-Forwarded-For` 末尾追加代理自己的地址后交给网站。网站取该头中最后一个不属于代理的地址，即是访客 IP。其他来源带的这些头会被替换成入口实际看到的地址和协议，防止访客伪造。
+
+Nginx 在另一台机器上时，在 `config.toml` 中加上它的地址，然后重启面板：
+
+```toml
+[gate]
+trusted_proxies = ["127.0.0.1", "::1", "10.0.0.5"]   # 填 [] 表示都不信任
+```
+
+面板重启后会把新列表交给正在运行的入口，不中断访问。若「设置」页提示入口版本落后，旧入口还不认识这项设置，需要先重启流量入口。本机若运行着 frp 等内网穿透并直接转发到访问端口，外部访客也会显示为本机，此时应把 `trusted_proxies` 改为 `[]`，或让穿透改为转发到 Nginx。
 
 ## 远程访问
 

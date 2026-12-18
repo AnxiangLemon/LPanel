@@ -264,7 +264,10 @@ func (m *Manager) RestartGate(who store.Actor) error {
 	return err
 }
 
-func (m *Manager) setRoute(ctx context.Context, r gate.Route) error { return m.gate.Set(ctx, r) }
+func (m *Manager) setRoute(ctx context.Context, r gate.Route) error {
+	r.Trust = m.Panel.Gate.TrustedProxies
+	return m.gate.Set(ctx, r)
+}
 
 // dropRoute frees the entry port after rolling updates were switched off.
 func (m *Manager) dropRoute(ctx context.Context, id string) error {

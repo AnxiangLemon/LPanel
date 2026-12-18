@@ -71,6 +71,12 @@ func New(dir, version string, panel *config.Panel, svc GateService, lg *log.Logg
 			routes = make(map[string]string, len(st.Routes))
 			for _, r := range st.Routes {
 				routes[r.ID] = r.Target
+				// config.toml may have changed while the panel was stopped.
+				if !slices.Equal(r.Trust, panel.Gate.TrustedProxies) {
+					if err := m.setRoute(m.ctx, r.Route); err != nil {
+						lg.Printf("流量入口：%s 更新可信代理：%v", r.ID, err)
+					}
+				}
 			}
 		}
 	}

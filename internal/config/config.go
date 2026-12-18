@@ -12,6 +12,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"lpanel/internal/gate"
 	"lpanel/internal/store"
 )
 
@@ -19,7 +20,15 @@ import (
 // web session can loosen the limits set here.
 type Panel struct {
 	Web  Web  `toml:"web"`
+	Gate Gate `toml:"gate"`
 	Logs Logs `toml:"logs"`
+}
+
+// Gate configures the entry in front of projects with rolling updates.
+type Gate struct {
+	// TrustedProxies may tell the program the visitor's address and protocol
+	// through X-Forwarded-For and X-Forwarded-Proto.
+	TrustedProxies []string `toml:"trusted_proxies"`
 }
 
 type Web struct {
@@ -59,6 +68,12 @@ session_hours = 168
 tls_cert = ""
 tls_key = ""
 
+[gate]
+# 平滑更新的流量入口前面若还有 Nginx 等反向代理，在这里列出它的地址，
+# 网站才能从 X-Forwarded-For 和 X-Forwarded-Proto 拿到访客的真实 IP 和协议。
+# 其他来源带的这些头会被替换，防止伪造。填 [] 表示都不信任。
+trusted_proxies = ["127.0.0.1", "::1"]
+
 [logs]
 # 面板收集的控制台输出：单个文件大小和保留份数
 max_size_mb = 20
@@ -75,6 +90,7 @@ func Load(dir string) (*Panel, error) {
 	}
 	p := &Panel{
 		Web:  Web{Listen: "127.0.0.1:17880", SessionHours: 168},
+		Gate: Gate{TrustedProxies: []string{"127.0.0.1", "::1"}},
 		Logs: Logs{MaxSizeMB: 20, Keep: 5},
 	}
 	if err := decode(path, p); err != nil {
@@ -88,6 +104,9 @@ func Load(dir string) (*Panel, error) {
 	}
 	if p.Web.SessionHours < 1 || p.Logs.MaxSizeMB < 1 || p.Logs.Keep < 1 {
 		return nil, errors.New("config.toml：session_hours、max_size_mb 和 keep 都必须大于 0")
+	}
+	if _, err := gate.ParseTrust(p.Gate.TrustedProxies); err != nil {
+		return nil, fmt.Errorf("config.toml：trusted_proxies 中的 %w", err)
 	}
 	for _, s := range p.Web.AllowIPs {
 		pre, err := netip.ParsePrefix(s)

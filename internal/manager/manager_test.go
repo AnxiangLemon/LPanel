@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -478,4 +479,31 @@ func TestProjectIDDuringConfigure(t *testing.T) {
 		}
 	}
 	wg.Wait()
+}
+
+// Trusted proxies come from config.toml, which only changes while the panel is
+// stopped: the running gate must pick up the new list when the panel returns.
+func TestGateTrustFollowsConfig(t *testing.T) {
+	b := newBench(t)
+	b.trust = []string{"127.0.0.1"}
+	b.reopen()
+	b.add(true, ver("v1", "aaaa", "ok"))
+	b.must(b.m.Start(b.p.ID, me))
+	b.until("traffic", routed)
+	trust := func() []string {
+		st, err := b.m.gate.Status(context.Background())
+		b.must(err)
+		return st.Routes[0].Trust
+	}
+	if got := trust(); !slices.Equal(got, b.trust) {
+		t.Fatal("route was set without the configured trust:", got)
+	}
+	b.trust = []string{"10.0.0.0/8"}
+	b.reopen()
+	if got := trust(); !slices.Equal(got, b.trust) {
+		t.Fatal("restarted panel kept the old trust:", got)
+	}
+	if got, _, err := b.get("/"); got != "v1" {
+		t.Fatal("traffic was disturbed:", got, err)
+	}
 }

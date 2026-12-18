@@ -152,6 +152,8 @@ type bench struct {
 	dir string
 	m   *Manager
 	p   config.Project
+
+	trust []string // gate.trusted_proxies in config.toml
 }
 
 var me = store.Actor{User: "admin", IP: "127.0.0.1"}
@@ -200,7 +202,7 @@ func newBench(t *testing.T) *bench {
 
 func (b *bench) open() {
 	b.t.Helper()
-	panel := &config.Panel{Logs: config.Logs{MaxSizeMB: 20, Keep: 5}}
+	panel := &config.Panel{Logs: config.Logs{MaxSizeMB: 20, Keep: 5}, Gate: config.Gate{TrustedProxies: b.trust}}
 	m, err := New(b.dir, "test", panel, nil, log.New(b.t.Output(), "", log.Ltime))
 	if err != nil {
 		b.t.Fatal(err)

@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -31,6 +32,9 @@ type Route struct {
 	Listen string   `json:"listen"`
 	Target string   `json:"target"` // empty answers 503
 	Block  []string `json:"block"`
+	// Trust lists the proxies (IPs or networks) whose X-Forwarded-* headers
+	// are passed on, such as an Nginx on the same machine. Others are replaced.
+	Trust []string `json:"trust,omitempty"`
 }
 
 type Load struct {
@@ -69,13 +73,14 @@ type backend struct {
 func (b *backend) load() Load { return Load{b.target, b.inflight.Load(), b.upgraded.Load()} }
 
 type route struct {
-	gate *Gate
-	mu   sync.RWMutex
-	conf Route
-	cur  *backend
-	old  []*backend
-	srv  *http.Server
-	err  string
+	gate  *Gate
+	mu    sync.RWMutex
+	conf  Route
+	trust []netip.Prefix
+	cur   *backend
+	old   []*backend
+	srv   *http.Server
+	err   string
 }
 
 // Gate owns all routes. Its state file is written before a change takes
@@ -116,7 +121,8 @@ func New(dataDir, version string, lg *log.Logger) (*Gate, error) {
 }
 
 func (g *Gate) newRoute(c Route) *route {
-	r := &route{gate: g, conf: c}
+	trust, _ := ParseTrust(c.Trust) // checked by Set before it was saved
+	r := &route{gate: g, conf: c, trust: trust}
 	if c.Target != "" {
 		r.cur = newBackend(c.Target)
 	}
@@ -138,7 +144,19 @@ func newBackend(target string) *backend {
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(u)
 			r.Out.Host = r.In.Host
-			r.SetXForwarded() // replaces whatever the client claimed
+			// ServeHTTP has already removed these unless a trusted proxy sent
+			// them; the proxy's own address is added to the chain.
+			for _, h := range forwarded {
+				if v := r.In.Header.Values(h); len(v) > 0 {
+					r.Out.Header[h] = slices.Clone(v)
+				}
+			}
+			r.SetXForwarded()
+			for _, h := range []string{"X-Forwarded-Host", "X-Forwarded-Proto"} {
+				if v := r.In.Header.Get(h); v != "" {
+					r.Out.Header.Set(h, v)
+				}
+			}
 			r.Out.Header.Del(probeHeader)
 			switch r.Out.Method {
 			case "GET", "HEAD", "OPTIONS":
@@ -160,6 +178,38 @@ func newBackend(target string) *backend {
 		},
 		ErrorLog: log.New(io.Discard, "", 0),
 	}}
+}
+
+// forwarded are the headers a proxy uses to say who the client is.
+var forwarded = []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto"}
+
+// ParseTrust reads IPs and networks such as "127.0.0.1" or "10.0.0.0/8".
+func ParseTrust(list []string) ([]netip.Prefix, error) {
+	out := make([]netip.Prefix, 0, len(list))
+	for _, s := range list {
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			a, err := netip.ParseAddr(s)
+			if err != nil {
+				return nil, fmt.Errorf("%q 不是有效的 IP 或网段", s)
+			}
+			p = netip.PrefixFrom(a, a.BitLen())
+		}
+		out = append(out, p.Masked())
+	}
+	return out, nil
+}
+
+// trusts reports whether the X-Forwarded-* headers from remote may be kept.
+func (r *route) trusts(remote string) bool {
+	ap, err := netip.ParseAddrPort(remote)
+	if err != nil {
+		return false
+	}
+	a := ap.Addr().Unmap()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return slices.ContainsFunc(r.trust, func(p netip.Prefix) bool { return p.Contains(a) })
 }
 
 type emptyBody struct{}
@@ -230,6 +280,11 @@ func (r *route) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
+	if !r.trusts(req.RemoteAddr) {
+		for _, h := range forwarded {
+			req.Header.Del(h) // a client must not choose the address the program sees
+		}
+	}
 	b, n := r.acquire(req.Header.Get("Upgrade") != "")
 	if b == nil {
 		w.Header().Set("Retry-After", "5")
@@ -258,6 +313,10 @@ func (r *route) blocked(path string) bool {
 // Set adds or changes a route. It returns once the change is on disk and new
 // requests use it.
 func (g *Gate) Set(c Route) error {
+	trust, err := ParseTrust(c.Trust)
+	if err != nil {
+		return fmt.Errorf("可信代理：%w", err)
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	r, fresh := g.routes[c.ID], false
@@ -288,7 +347,7 @@ func (g *Gate) Set(c Route) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	before := r.conf.Target
-	r.conf = c
+	r.conf, r.trust = c, trust
 	if r.cur == nil && c.Target != "" || r.cur != nil && r.cur.target != c.Target {
 		next := r.take(c.Target)
 		if r.cur != nil {
