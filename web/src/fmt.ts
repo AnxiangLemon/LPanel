@@ -45,7 +45,8 @@ type Tone = 'ok' | 'bad' | 'warn' | 'off'
 
 // status is what the badge shows. Health failures only mark a project.
 export function status(v: View): { text: string; tone: Tone; busy?: boolean } {
-  if (v.overdue) return { text: '停止超时', tone: 'bad' }
+  if (v.waiting_child) return { text: '等待子进程', tone: 'warn', busy: true }
+  if (v.overdue) return { text: '未能停止', tone: 'bad' }
   if (v.task && v.task.name.startsWith('更新')) return { text: '正在更新', tone: 'warn', busy: true }
   switch (v.phase) {
     case 'running':
@@ -53,18 +54,37 @@ export function status(v: View): { text: string; tone: Tone; busy?: boolean } {
       return { text: '运行中', tone: 'ok' }
     case 'online': return v.health.status === 'bad' ? { text: '检查未通过', tone: 'warn' } : { text: '在线', tone: 'ok' }
     case 'offline': return { text: '离线', tone: 'bad' }
-    case 'starting': return { text: '启动中', tone: 'warn', busy: true }
+    case 'starting': return { text: v.task?.retry ? '正在重试' : '启动中', tone: 'warn', busy: true }
     case 'waiting': return { text: '等待依赖', tone: 'warn', busy: true }
     case 'stopping': return { text: '正在停止', tone: 'warn', busy: true }
+    case 'resolving': return { text: '正在释放端口', tone: 'warn', busy: true }
     case 'backoff': return { text: '等待重试', tone: 'bad' }
-    case 'failed': return { text: '启动失败', tone: 'bad' }
+    case 'failed': return { text: v.retry_at ? '等待重试' : v.port_conflict ? '端口占用' : '启动失败', tone: 'bad' }
     case 'unknown': return { text: '待确认', tone: 'warn' }
     default: return { text: '已停止', tone: 'off' }
   }
 }
 
+export function projectProblem(v: View, now: number): string {
+  if (v.phase === 'resolving') return '正在等待占用进程退出，端口释放后将自动启动项目。'
+  if (v.waiting_child) return '启动器已退出，正在确认子进程是否监听项目端口，最多等待 10 秒。'
+  if (v.overdue) return `${v.reason || '程序仍在运行'}。可以再次停止，或强制结束。`
+  if (v.phase === 'unknown') return v.reason || '无法确认项目进程，请检查面板的运行权限。'
+  if (v.old_overdue) return '有一个版本没有按时退出，请到“更新”页处理。'
+  if (v.phase === 'backoff' || v.phase === 'failed') {
+    const reason = v.reason || '启动失败'
+    if (v.retry_at) return `${reason}。${until(v.retry_at, now)}重试${v.failures ? `（第 ${v.failures} 次失败）` : ''}`
+    if (v.port_conflict) return `${reason}。${v.mode === 'guard' ? '已暂停自动重试。' : ''}${v.conflict ? '' : '请释放端口或修改端口后手动重试。'}`
+    return reason
+  }
+  if (v.phase === 'starting' && v.task?.retry) return v.reason || '正在尝试重新启动项目。'
+  if (v.phase === 'waiting' || v.phase === 'offline') return v.reason || ''
+  if (v.health.status === 'bad') return '健康检查未通过：' + (v.health.message || '')
+  return ''
+}
+
 export function needsAttention(v: View): boolean {
-  return status(v).tone === 'bad' || v.phase === 'unknown' || !!v.old_overdue || v.health.status === 'bad'
+  return status(v).tone === 'bad' || v.phase === 'unknown' || v.phase === 'resolving' || !!v.task?.retry || !!v.old_overdue || v.health.status === 'bad'
 }
 
 export const modeName: Record<View['mode'], string> = { guard: '守护', manual: '手动', watch: '只看不动' }

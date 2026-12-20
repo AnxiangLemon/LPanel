@@ -1,16 +1,18 @@
 // Calls to the panel. Every error carries the panel's own message.
 
 export interface Health { status: '' | 'ok' | 'bad'; message?: string; since?: number; last_ok?: number }
-export interface Task { name: string; user: string; began: number; cancel?: boolean }
-export interface Slot { port: number; state: 'free' | 'live' | 'boot' | 'drain' | 'idle'; label?: string; pid?: number }
+export interface Task { name: string; user: string; began: number; cancel?: boolean; retry?: boolean; can_kill?: boolean }
+export interface PortConflict { port: number; pid?: number; exe?: string; token?: string; blocked?: string }
+export interface Slot { port: number; state: 'free' | 'live' | 'boot' | 'drain' | 'idle'; label?: string; pid?: number; started?: number }
 export interface UpdateView { release: string; label: string; from: string; steps: string[]; step: number; status: 'running' | 'done' | 'failed'; message?: string; began: number }
 export interface View {
   id: string; name: string; mode: 'guard' | 'manual' | 'watch'; port: number
-  phase: string; reason?: string; retry_at?: number; failures: number
+  phase: string; reason?: string; retry_at?: number; failures: number; port_conflict?: boolean; conflict?: PortConflict; waiting_child?: boolean
   health_type: string; health: Health; pid?: number; exe?: string; started?: number
   cpu: number | null; mem: number | null; task?: Task; overdue?: boolean; pending?: boolean
   auto_start: boolean; updates: boolean; routed?: boolean; slots?: Slot[]
   release?: string; releases_rev?: number; label?: string; saved?: string; update?: UpdateView
+  exe_sync?: { status: 'pending' | 'syncing' | 'synced' | 'failed'; message?: string; can_sync?: boolean; manual?: boolean }
   old_overdue?: boolean; old_upgraded?: number; old_inflight?: number; drain_timeout?: number
 }
 export interface SystemView { cpu: number; mem_used: number; mem_total: number; disk_used: number; disk_total: number; net_in: number; net_out: number }
@@ -33,7 +35,7 @@ export interface Project {
   health: { type: string; addr: string; path: string; status: number; body: string; interval: number; timeout: number }
   stop: { method: string; file: string; timeout: number }
   logs: { discard: boolean; files: string[] | null }
-  update: { enabled: boolean; slots: number[] | null; public: boolean; block: string[] | null; keep: number; start_timeout: number; drain_timeout: number }
+  update: { enabled: boolean; sync_exe?: boolean; slots: number[] | null; public: boolean; block: string[] | null; keep: number; start_timeout: number; drain_timeout: number }
 }
 
 export class ApiError extends Error {

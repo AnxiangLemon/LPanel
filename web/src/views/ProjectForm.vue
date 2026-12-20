@@ -1,35 +1,54 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
-import { call, get, type Project } from '../api'
-import { act, confirm, go, guardLeave, say } from '../state'
-import { preset, projectFields, readProject, suggestedSlots, withWebsitePort } from '../projectForm'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
+import { call, get, type Project, type View } from '../api'
+import { confirm, go, guardLeave, route, say } from '../state'
+import { projectControls } from '../projectControls'
+import * as A from '../actions'
+import { errorField, preset, projectFields, projectForSave, shouldConfirmExeSync, suggestedSlots } from '../projectForm'
 import Pick from '../parts/Pick.vue'
 
-const props = defineProps<{ id?: string }>()
-const loaded = ref(!props.id)
-const error = ref('')
+const props = defineProps<{ v?: View }>()
+const id = props.v?.id
+const loaded = ref(!id)
+const loadError = ref('')
+const form = ref<HTMLFormElement>()
 const saving = ref(false)
-let savedProject: Project | undefined
+const savedProject = shallowRef<Project>()
 const waits = [{ seconds: '30', label: '30 秒' }, { seconds: '120', label: '2 分钟' }, { seconds: '300', label: '5 分钟' }]
 
 const f = reactive(projectFields())
 
 // What was last loaded or saved; leaving with other input asks first.
-let clean = ''
-const settle = () => (clean = JSON.stringify(f))
-onBeforeUnmount(guardLeave(() => loaded.value && JSON.stringify(f) !== clean))
-if (!props.id) settle()
+const clean = ref(JSON.stringify(f))
+const changed = computed(() => loaded.value && JSON.stringify(f) !== clean.value)
+const settle = () => (clean.value = JSON.stringify(f))
+onBeforeUnmount(guardLeave(() => changed.value))
+async function restore() {
+  if (!changed.value || !(await confirm('还原修改？', '将恢复到上次保存的设置，本次未保存的内容会丢失。', '还原', true))) return
+  Object.assign(f, JSON.parse(clean.value))
+  say('已还原到上次保存的设置')
+}
 
-if (props.id) {
-  get<Project>(`projects/${encodeURIComponent(props.id)}`).then(p => {
-    savedProject = p
+async function load() {
+  if (!id) return
+  loadError.value = ''
+  try {
+    const p = await get<Project>(`projects/${encodeURIComponent(id)}`)
+    savedProject.value = p
     Object.assign(f, projectFields(p))
     settle()
     loaded.value = true
-  }).catch(e => (error.value = e.message))
+  } catch (e) {
+    loadError.value = (e as Error).message
+  }
 }
+load()
 
 const watchOnly = computed(() => f.mode === 'watch')
+watch(() => f.up && !watchOnly.value, enabled => {
+  if (!enabled) f.sync_exe = false
+})
+const clearingLaunch = computed(() => watchOnly.value && savedProject.value && savedProject.value.mode !== 'watch')
 const modes = [
   { value: 'guard', label: '守护', hint: '意外退出后自动重启' },
   { value: 'manual', label: '手动', hint: '由我启动和停止，退出后不重启' },
@@ -55,24 +74,39 @@ const sceneTips: Record<string, string> = {
   watch: '只需填写名称和端口，面板不会启动、停止或修改它。',
 }
 const scene = ref('plain')
+// Changing the management mode directly should also update the selected card.
+// Do not reapply a preset here, as it would overwrite manual choices.
+watch(watchOnly, watching => {
+  if (id) return
+  if (watching) scene.value = 'watch'
+  else if (scene.value === 'watch') scene.value = f.up ? 'rollout' : f.htype === 'http' ? 'web' : 'plain'
+})
 function chooseScene(s: string) {
   if (scene.value === s) return
-  const fresh = JSON.stringify(f) === clean
+  const fresh = !changed.value
   scene.value = s
   Object.assign(f, preset(s))
   if (fresh) settle()
 }
+function moveScene(e: KeyboardEvent) {
+  const delta = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[e.key]
+  if (!delta) return
+  e.preventDefault()
+  const i = scenes.findIndex(s => s.value === scene.value)
+  const next = (i + delta + scenes.length) % scenes.length
+  chooseScene(scenes[next].value)
+  const group = e.currentTarget as HTMLElement
+  group.querySelectorAll('button')[next].focus()
+}
 
 const website = computed(() => !watchOnly.value && (f.up || f.htype === 'http' || scene.value === 'web'))
 function toggleRollout() {
-  if (!props.id) scene.value = f.up ? 'rollout' : 'web'
+  if (!id) scene.value = f.up ? 'rollout' : 'web'
   if (f.up && !f.htype) f.htype = 'http'
 }
 const startup = ref<HTMLDetailsElement>()
 const hasPort = computed(() => f.args.includes('{{port}}') || /^[^=\n]+=.*\{\{port\}\}/m.test(f.env))
 const portHint = computed(() => f.portMethod === 'arg' ? '--port={{port}}' : 'PORT={{port}}')
-const portError = ref('')
-watch(() => [f.up, f.portMethod, f.args, f.env, f.mode], () => { portError.value = '' })
 function editPort() {
   if (!hasPort.value) f.portMethod = 'custom'
   if (startup.value) startup.value.open = true
@@ -87,7 +121,7 @@ function useHTTP() {
 // The name follows the program's file name until the user types their own.
 let autoName = ''
 watch(() => f.exe, exe => {
-  if (props.id || (f.name && f.name !== autoName)) return
+  if (id || (f.name && f.name !== autoName)) return
   const base = exe.trim().replace(/["']/g, '').split(/[\\/]/).pop() || ''
   autoName = base.replace(/\.(exe|bat|cmd|ps1|sh|jar|py|js)$/i, '').slice(0, 60)
   f.name = autoName
@@ -107,49 +141,106 @@ const stops = [
   { value: 'file', label: '创建停止文件', hint: '程序发现文件后自行退出' },
 ]
 
-function build(): Project {
-  const p = readProject(f, savedProject)
-  if (!p.update.enabled) return p
-  try {
-    return { ...p, ...withWebsitePort(f.portMethod, p.args, p.env) }
-  } catch (e) {
-    portError.value = (e as Error).message
-    throw e
+const error = ref('')
+const invalid = shallowRef<HTMLElement>()
+const errorRow = computed(() => invalid.value?.closest('.field'))
+function clearError() {
+  invalid.value?.removeAttribute('aria-invalid')
+  invalid.value?.removeAttribute('aria-errormessage')
+  invalid.value = undefined
+  error.value = ''
+}
+watch(f, clearError)
+async function showError(e: Error, submitted?: Project) {
+  const field = errorField(e, submitted)
+  const input = field ? form.value?.querySelector<HTMLElement>('#' + field) : null
+  if (input) {
+    // An advanced option can be inside two collapsed sections.
+    for (let d = input.closest('details'); d; d = d.parentElement?.closest('details') ?? null) d.open = true
+    input.setAttribute('aria-invalid', 'true')
+    input.setAttribute('aria-errormessage', 'project-error')
+    invalid.value = input
   }
+  error.value = e.message
+  await nextTick()
+  const target = input || form.value?.querySelector<HTMLElement>('#project-error')
+  target?.focus({ preventScroll: true })
+  target?.scrollIntoView({ block: 'center' })
+}
+
+const busy = computed(() => props.v?.task && !props.v.task.retry)
+function saveKey(e: KeyboardEvent) {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.isComposing || e.key.toLowerCase() !== 's') return
+  e.preventDefault()
+  if (!e.repeat) save()
 }
 
 async function save() {
-  if (saving.value) return
-  error.value = ''
-  portError.value = ''
+  if (saving.value || busy.value || (props.v && A.pending(props.v))) return
+  clearError()
+  let p: Project | undefined
   try {
-    const p = build()
+    p = projectForSave(f, savedProject.value)
+    if (clearingLaunch.value && !(await confirm('改为只看不动？', '保存后会清除项目的启动、停止和平滑更新设置，包括启动参数和环境变量。程序文件和日志会保留。', '确认更改', true))) return
+    if (shouldConfirmExeSync(p, savedProject.value)) {
+      const text = `每次切换或回退成功后，面板会覆盖以下路径的主程序，文件不存在时会创建。\n${p.exe}\n\n本次保存不会改动文件。保存后可在“更新”页点“立即同步当前版本”。原配置和依赖文件保持不变。`
+      if (!(await confirm('开启原程序同步？', text, '确认并保存', true))) return
+    }
+    if (!form.value) return
+    const focus = document.activeElement
     saving.value = true
-    const r = await call<{ id: string }>(props.id ? 'PUT' : 'POST', props.id ? `projects/${encodeURIComponent(props.id)}` : 'projects', p)
-    savedProject = p
-    if (props.id && f.up && !watchOnly.value && !hasPort.value) {
+    const r = await call<{ id: string }>(id ? 'PUT' : 'POST', id ? `projects/${encodeURIComponent(id)}` : 'projects', p)
+    if (!form.value) return
+    if (clearingLaunch.value) {
+      // The server has now discarded these fields. Keep drafts intact up to
+      // this point, including on cancellation or a failed save.
+      p = {
+        ...p, exe: '', workdir: '', args: null, args_if_saved: null, wait_for: null, auto_start: false,
+        logs: { ...p.logs, discard: false },
+        update: { enabled: false, public: false, block: null, slots: null, keep: 0, start_timeout: 0, drain_timeout: 0 },
+      }
+      Object.assign(f, projectFields(p))
+    } else if (id && f.up && !watchOnly.value && !hasPort.value) {
       // Show the saved shortcut in the actual start settings on subsequent edits.
       const launch = projectFields(p)
       f.args = launch.args
       f.env = launch.env
       f.portMethod = ''
     }
+    savedProject.value = p
     settle()
-    say(props.id ? '已保存' : '已添加')
-    if (!props.id) go(`p/${r.id}`)
+    say(id ? '已保存' : '已添加')
+    if (!id) go(`p/${r.id}`)
+    else if (focus instanceof HTMLElement && form.value.contains(focus)) {
+      saving.value = false
+      await nextTick()
+      if (document.activeElement === document.body) focus.focus({ preventScroll: true })
+    }
   } catch (e) {
-    if (portError.value) document.getElementById('port-arg')?.focus()
-    else error.value = (e as Error).message
+    saving.value = false
+    await showError(e as Error, p)
   } finally {
     saving.value = false
   }
 }
 
+const controls = computed(() => props.v && projectControls(props.v, true))
+const hint = computed(() => {
+  const v = props.v
+  if (!v) return ''
+  if (v.waiting_child) return '正在确认子进程，请稍后再移除项目。'
+  if (v.old_overdue) return '请先在“更新”页处理未退出的版本，再移除项目。'
+  if (v.slots?.some(s => s.state === 'drain')) return '请等待旧版本退出，再移除项目。'
+  if (v.phase === 'unknown') return '请先确认项目进程状态，再移除项目。'
+  if (controls.value?.retrying) return f.mode === 'guard' ? '下次重试会使用新设置。也可以先在上方停止重试。' : '保存后将停止自动重试。'
+  if (v.task) return '请等待当前操作完成，再保存或移除项目。'
+  if (!controls.value?.remove) return '修改启动设置后需要重启才生效。移除前请先停止项目。'
+  return ''
+})
 async function remove() {
-  if (!(await confirm(`移除 ${f.name}？`, '面板不再管理这个项目。程序文件、日志和已上传的版本都会保留。', '移除', true))) return
-  if (await act(() => call('DELETE', `projects/${encodeURIComponent(props.id!)}`), '已移除')) {
+  if (props.v && await A.remove(props.v)) {
     settle()
-    go('')
+    if (route.parts[0] === 'p' && route.parts[1] === id) go('')
   }
 }
 const vars = '{{port}} {{deploy_id}} {{slot}} {{release_dir}}'
@@ -157,7 +248,7 @@ const vars = '{{port}} {{deploy_id}} {{slot}} {{release_dir}}'
 
 <template>
   <template v-if="!id">
-    <a class="back" href="#/">← 全部项目</a>
+    <a class="back" href="#/">← 返回项目列表</a>
     <div class="page-head">
       <div>
         <p class="eyebrow">新建项目<em>New project</em></p>
@@ -165,15 +256,18 @@ const vars = '{{port}} {{deploy_id}} {{slot}} {{release_dir}}'
       </div>
     </div>
   </template>
-  <p v-if="!loaded && !error" class="s">加载中…</p>
-  <p v-if="!loaded && error" class="note bad">{{ error }}</p>
-  <form v-if="loaded" :inert="saving" @submit.prevent="save">
+  <p v-if="!loaded && !loadError" class="s">加载中…</p>
+  <div v-if="loadError" class="note bad head" role="alert">
+    <span>{{ loadError }}</span>
+    <button class="sm" @click="load">重新加载</button>
+  </div>
+  <form v-if="loaded" ref="form" novalidate :inert="saving || (v && A.pending(v))" :aria-busy="saving" @submit.prevent="save" @keydown="saveKey">
     <section v-if="!id" class="card pad" style="margin-bottom:16px">
       <p class="eyebrow">第一步 · 选择场景<em>Preset</em></p>
-      <div class="scenes" role="radiogroup" aria-label="这是什么程序">
+      <div class="scenes" role="radiogroup" aria-label="这是什么程序" @keydown="moveScene">
         <button
           v-for="s in scenes" :key="s.value" type="button" role="radio"
-          class="scene-card" :aria-checked="scene === s.value" @click="chooseScene(s.value)"
+          class="scene-card" :aria-checked="scene === s.value" :tabindex="scene === s.value ? 0 : -1" @click="chooseScene(s.value)"
         >
           <b>{{ s.label }}</b>
           <small>{{ s.hint }}</small>
@@ -187,12 +281,15 @@ const vars = '{{port}} {{deploy_id}} {{slot}} {{release_dir}}'
       <div class="field">
         <label for="f-mode">管理方式</label>
         <Pick id="f-mode" v-model="f.mode" :options="modes" wide />
-        <small v-if="watchOnly">面板不会启动、停止或修改它，也不会改动它的配置。</small>
+        <small v-if="clearingLaunch" style="color:var(--warn)">保存后会清除面板中的启动、停止和平滑更新设置。程序文件和日志会保留。</small>
+        <small v-else-if="watchOnly">面板只查看状态和日志，不干涉启停。</small>
       </div>
       <div v-if="!watchOnly" class="field">
         <label for="f-exe">{{ website ? '网站程序路径' : '可执行文件' }}</label>
-        <input id="f-exe" v-model="f.exe" class="mono" required placeholder="服务器上的完整文件路径">
-        <small>Windows 例如 <span class="mono">D:\apps\site.exe</span>，Linux 例如 <span class="mono">/opt/site/site</span></small>
+        <input id="f-exe" v-model="f.exe" class="mono" required placeholder="服务器上的完整文件路径" aria-describedby="exe-hint">
+        <small v-if="v?.updates && v.release && f.up" id="exe-hint">面板从版本目录启动。请保留登记路径和工作目录，{{ f.sync_exe ? '原文件删除后下次同步会重建' : '原文件可以删除' }}。改主程序名或关闭平滑更新时，这里的文件必须存在。</small>
+        <small v-else-if="v?.updates && v.release" id="exe-hint">关闭平滑更新后，面板将直接启动这里的程序。保存前请确认文件存在且版本正确。</small>
+        <small v-else id="exe-hint">Windows 例如 <span class="mono">D:\apps\site.exe</span>，Linux 例如 <span class="mono">/opt/site/site</span>。<template v-if="f.up">首次导入只复制主程序。需要随附依赖时，请在“更新”页上传压缩包。</template></small>
       </div>
       <div class="field">
         <label for="f-port">{{ website ? '访问端口' : '端口' }}</label>
@@ -209,8 +306,7 @@ const vars = '{{port}} {{deploy_id}} {{slot}} {{release_dir}}'
           <span v-else class="pill green cn">已在启动设置中指定</span>
           <button type="button" class="sm" :aria-pressed="!hasPort && f.portMethod === 'custom'" @click="editPort">{{ hasPort ? '查看设置' : '自行填写' }}</button>
         </div>
-        <small v-if="portError" style="color:var(--bad)" role="alert">{{ portError }}</small>
-        <small v-else-if="!hasPort && !f.portMethod">按网站支持的方式选一项。例如平时用 site --port=8080 启动，就选第一项。{{ id ? '端口不能改时请关闭平滑更新。' : '端口不能改时请选择“普通网站”。' }}</small>
+        <small v-if="!hasPort && !f.portMethod">按网站支持的方式选一项。例如平时用 site --port=8080 启动，就选第一项。{{ id ? '端口不能改时请关闭平滑更新。' : '端口不能改时请选择“普通网站”。' }}</small>
         <small v-else-if="!hasPort && f.portMethod === 'custom'">在下方启动参数或环境变量中，把原端口号换成 <span v-pre>{{port}}</span>。</small>
         <small v-else>
           <template v-if="!hasPort">保存时自动添加 <span class="mono">{{ portHint }}</span>。</template>
@@ -255,7 +351,7 @@ const vars = '{{port}} {{deploy_id}} {{slot}} {{release_dir}}'
           <div class="field"><label for="f-hs">期望状态码</label><input id="f-hs" v-model="f.hstatus" inputmode="numeric"></div>
           <div class="field"><label for="f-hb">响应内容规则</label><input id="f-hb" v-model="f.hbody" class="mono" placeholder="正则，可留空"><small>可选正则。若含括号，第 1 个捕获组会作为数据标识，平滑更新时要求新旧两版一致（如数据库摘要）</small></div>
         </template>
-        <div class="field"><label for="f-hi">间隔 / 超时（秒）</label><div class="row"><input id="f-hi" v-model="f.hinterval" inputmode="numeric" aria-label="间隔"><input v-model="f.htimeout" inputmode="numeric" aria-label="超时"></div></div>
+        <div class="field"><label for="f-hi">间隔 / 超时（秒）</label><div class="row"><input id="f-hi" v-model="f.hinterval" inputmode="numeric" aria-label="间隔"><input id="f-htimeout" v-model="f.htimeout" inputmode="numeric" aria-label="超时"></div></div>
       </template>
     </details>
 
@@ -265,7 +361,7 @@ const vars = '{{port}} {{deploy_id}} {{slot}} {{release_dir}}'
         <label for="f-sm">停止方式</label>
         <Pick id="f-sm" v-model="f.stop_method" :options="stops" wide />
       </div>
-      <div v-if="f.stop_method === 'file'" class="field"><label for="f-sf">停止文件路径</label><input id="f-sf" v-model="f.stop_file" class="mono" placeholder="{{release_dir}}/stop-{{deploy_id}}.request"><small>停止时面板会创建此空文件通知程序自行退出，退出后自动清理</small></div>
+      <div v-if="f.stop_method === 'file'" class="field"><label for="f-sf">停止文件路径</label><input id="f-sf" v-model="f.stop_file" class="mono" required placeholder="{{release_dir}}/stop-{{deploy_id}}.request"><small>停止时面板会创建此空文件通知程序自行退出，退出后自动清理</small></div>
       <div class="field"><label for="f-st">等待退出（秒）</label><input id="f-st" v-model="f.stop_timeout" inputmode="numeric"><small>超时后不会自动强制结束，由你决定是否强制结束</small></div>
     </details>
 
@@ -280,6 +376,11 @@ const vars = '{{port}} {{deploy_id}} {{slot}} {{release_dir}}'
       <div class="field"><span>启用</span><label class="check"><input v-model="f.up" type="checkbox" @change="toggleRollout">网站支持同时运行两个版本，并能指定不同的端口</label></div>
       <template v-if="f.up">
         <div class="field">
+          <span>独立运行</span>
+          <label class="check"><input v-model="f.sync_exe" type="checkbox" aria-describedby="sync-hint">同步到原程序路径</label>
+          <small id="sync-hint">切换或回退成功后会自动覆盖原主程序。保存设置不改动文件，需立即复制时请在“更新”页点“立即同步当前版本”。配置和依赖文件保持不变，独立启动时请自行准备所需参数。</small>
+        </div>
+        <div class="field">
           <label for="f-drain">等待请求完成（秒）</label>
           <div class="head">
             <input id="f-drain" v-model="f.drain_timeout" class="mono" inputmode="numeric" required style="max-width:104px" aria-describedby="drain-hint">
@@ -290,7 +391,7 @@ const vars = '{{port}} {{deploy_id}} {{slot}} {{release_dir}}'
         </div>
         <details class="adv">
           <summary>高级选项<small>一般不用改</small></summary>
-          <div class="field"><label for="f-s1">内部端口</label><div class="row"><input id="f-s1" v-model="f.slot1" inputmode="numeric" :placeholder="autoSlots[0] || '8081'" aria-label="内部端口 1"><input v-model="f.slot2" inputmode="numeric" :placeholder="autoSlots[1] || '8082'" aria-label="内部端口 2"></div><small>留空会建议两个相邻的端口。请确保其他程序没有使用它们。</small></div>
+          <div class="field"><label for="f-s1">内部端口</label><div class="row"><input id="f-s1" v-model="f.slot1" inputmode="numeric" :placeholder="autoSlots[0] || '8081'" aria-label="内部端口 1"><input id="f-s2" v-model="f.slot2" inputmode="numeric" :placeholder="autoSlots[1] || '8082'" aria-label="内部端口 2"></div><small>留空会建议两个相邻的端口。请确保其他程序没有使用它们。</small></div>
           <div class="field"><label for="f-kp">保留版本数</label><input id="f-kp" v-model="f.keep" inputmode="numeric"><small>可以回退到的旧版本数量</small></div>
           <div class="field"><label for="f-sto">新版启动时限（秒）</label><input id="f-sto" v-model="f.start_timeout" inputmode="numeric" required><small>默认 60 秒。到时仍未通过检查，就保留当前版本。可填 1 到 3600。</small></div>
           <div class="field"><label for="f-bl">不对外的路径</label><textarea id="f-bl" v-model="f.block" rows="2" placeholder="/_lpanel"></textarea><small>以这些开头的路径外部访问会被拒绝，只有面板能访问，每行一个</small></div>
@@ -299,11 +400,46 @@ const vars = '{{port}} {{deploy_id}} {{slot}} {{release_dir}}'
       </template>
     </details>
 
-    <p v-if="error" role="alert" class="note bad" style="margin:16px 0 0">{{ error }}</p>
-    <div class="form-foot">
-      <button class="main" :disabled="saving">{{ saving ? '保存中…' : id ? '保存' : '添加' }}</button>
-      <small v-if="id">正在运行的项目，修改启动设置后需要重启才生效</small>
-      <button v-if="id" type="button" class="danger push" title="只从面板列表中移除，不删除服务器上的程序文件和数据" @click="remove">移除项目</button>
+    <Teleport v-if="errorRow" :to="errorRow">
+      <small id="project-error" class="field-error" role="alert">{{ error }}</small>
+    </Teleport>
+    <p v-else-if="error" id="project-error" tabindex="-1" role="alert" class="note bad" style="margin:16px 0 0">{{ error }}</p>
+    <div v-if="v" class="form-foot">
+      <small>{{ hint || '移除后，程序文件、日志和已上传的版本都会保留。' }}</small>
+      <button type="button" class="danger push" :disabled="!controls?.remove || busy" title="只从面板列表中移除，不删除服务器上的程序文件和数据" @click="remove">移除项目</button>
+    </div>
+    <div class="form-foot save-bar">
+      <button class="main" type="submit" :disabled="saving || busy" aria-keyshortcuts="Control+s Meta+s">{{ saving ? '保存中…' : id ? '保存' : '添加' }}</button>
+      <small role="status" :class="{ changed }">{{ busy ? '操作完成后可保存' : changed ? '有未保存的修改' : id ? '已保存' : '新项目' }}</small>
+      <small class="shortcut">Ctrl / ⌘ + S</small>
+      <button v-if="id && changed" type="button" class="push" @click="restore">还原修改</button>
     </div>
   </form>
 </template>
+
+<style scoped>
+.save-bar {
+  position: sticky;
+  bottom: max(10px, env(safe-area-inset-bottom));
+  z-index: 4;
+  padding: 10px 14px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: var(--shadow-hi);
+}
+.changed { color: var(--warn) }
+.shortcut { font: 12px var(--mono); color: var(--soft) }
+.field-error { color: var(--bad); overflow-wrap: anywhere }
+.field :deep([aria-invalid=true]) { border-color: var(--bad); box-shadow: 0 0 0 3px var(--badbg) }
+form :is(input, textarea, button, summary) { scroll-margin-block: 100px }
+@media (max-width: 820px) {
+  .save-bar { gap: 8px; padding: 8px }
+  .save-bar button { padding-inline: 10px }
+  .shortcut { display: none }
+  .field input.mono { font-size: 16px }
+}
+@media (max-height: 440px) {
+  .save-bar { position: static }
+}
+</style>

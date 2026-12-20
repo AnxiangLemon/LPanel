@@ -122,6 +122,20 @@ func verify(ctx context.Context, cfg *config.Project, p *process.Proc, inst *ins
 func (u *unit) tick(now time.Time) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if prev := u.previous; prev != nil && !u.removed && u.proc == nil && u.task == nil {
+		if u.followListener() {
+			if prev.stopping {
+				// A stop arrived while the child still had no listening socket.
+				if t, err := u.begin("停止", store.System); err == nil {
+					u.startStopping(t)
+				}
+			}
+			u.m.Changed()
+		} else if now.After(prev.until) || !prev.proc.HasLiveChildren() {
+			u.previous = nil
+			u.m.Changed()
+		}
+	}
 	watch := u.cfg.Mode == config.Watch
 	if watch && u.proc == nil && u.cfg.Port > 0 && now.After(u.nextFind) {
 		u.nextFind = now.Add(30 * time.Second)
@@ -143,7 +157,7 @@ func (u *unit) tick(now time.Time) {
 		go u.checkWatched(cfg)
 		return
 	}
-	needRoute := u.st.Cur != nil && u.st.Cur.Slot >= 0 && !u.routed && !u.overdue
+	needRoute := u.st.Cur != nil && u.st.Cur.Slot >= 0 && !u.routed && !u.overdue && u.phase == Running && u.st.Desired == wantRunning
 	if u.proc == nil || u.proc.Exited() || u.run.Health.Type == "" && !needRoute {
 		return
 	}
@@ -186,7 +200,7 @@ func (u *unit) check(p *process.Proc, inst *instance, cfg config.Project, saved 
 		u.st.Saved = mark
 		u.save()
 	}
-	if !needRoute || u.task != nil {
+	if !needRoute || u.task != nil || u.routed || u.overdue || u.st.Desired != wantRunning {
 		u.mu.Unlock()
 		return
 	}
@@ -201,7 +215,8 @@ func (u *unit) check(p *process.Proc, inst *instance, cfg config.Project, saved 
 	u.mu.Lock()
 	if err == nil && u.proc == p {
 		u.routed = true
-		u.recordFirstDeployment(inst.Release, p.StartedAt)
+		u.recordDeployment(inst, p.StartedAt)
+		u.syncOnFirstRoute()
 	} else if err != nil {
 		u.health.set(fmt.Errorf("流量入口没有响应，%s", short(err)))
 	}

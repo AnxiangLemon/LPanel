@@ -204,6 +204,10 @@ func InstallGate(to string) error {
 
 // same reports whether two files hold the same bytes.
 func same(a, b string) bool {
+	return sameContext(context.Background(), a, b)
+}
+
+func sameContext(ctx context.Context, a, b string) bool {
 	fa, err := os.Open(a)
 	if err != nil {
 		return false
@@ -221,6 +225,9 @@ func same(a, b string) bool {
 	}
 	ba, bb := make([]byte, 64<<10), make([]byte, 64<<10)
 	for {
+		if ctx.Err() != nil {
+			return false
+		}
 		na, ea := io.ReadFull(fa, ba)
 		nb, eb := io.ReadFull(fb, bb)
 		if na != nb || !bytes.Equal(ba[:na], bb[:nb]) {
@@ -267,6 +274,40 @@ func (m *Manager) RestartGate(who store.Actor) error {
 func (m *Manager) setRoute(ctx context.Context, r gate.Route) error {
 	r.Trust = m.Panel.Gate.TrustedProxies
 	return m.gate.Set(ctx, r)
+}
+
+// Stop forwarding before freeing a backend's port. After a panel restart the
+// saved project settings may refer to a different, not-yet-applied port.
+func (u *unit) blockTraffic(ctx context.Context) error {
+	u.mu.Lock()
+	inst := u.st.Cur
+	u.mu.Unlock()
+	if inst == nil || inst.Slot < 0 {
+		return nil
+	}
+	st, err := u.m.gate.Status(ctx)
+	if err == nil {
+		for _, r := range st.Routes {
+			if r.ID != u.id || r.Target == "" {
+				continue
+			}
+			if r.Error != "" {
+				// An inactive entry must not come back pointing at a dead slot.
+				err = u.m.gate.Delete(ctx, u.id)
+			} else {
+				r.Target = ""
+				err = u.m.setRoute(ctx, r.Route)
+			}
+			break
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("流量入口未能暂停转发：%w", err)
+	}
+	u.mu.Lock()
+	u.routed = false
+	u.mu.Unlock()
+	return nil
 }
 
 // dropRoute frees the entry port after rolling updates were switched off.

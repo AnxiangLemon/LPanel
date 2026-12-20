@@ -19,8 +19,16 @@ import (
 // the health check has confirmed who is answering.
 func (u *unit) launch(t *task) error {
 	u.mu.Lock()
+	// A restart may have just stopped a launcher whose child is booting.
+	if u.awaitingChild() {
+		u.mu.Unlock()
+		return errChildPending
+	}
 	cfg := u.cfg
 	u.mu.Unlock()
+	if t.ctx.Err() != nil {
+		return errCancelled
+	}
 	if err := u.waitFor(t, cfg.WaitFor); err != nil {
 		return err
 	}
@@ -48,15 +56,28 @@ func (u *unit) launch(t *task) error {
 	}
 	p, inst, err := u.spawn(cfg, exe, slot, port, release)
 	if err != nil {
+		if _, ok := errors.AsType[*portConflict](err); ok {
+			u.mu.Lock()
+			defer u.mu.Unlock()
+			// A launcher can exit before its child opens the listening socket.
+			if u.followListener() {
+				return nil
+			}
+		}
 		return err
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.proc, u.run, u.st.Cur, u.st.Slot = p, cfg, inst, max(slot, 0)
+	u.previous, u.conflict, u.conflicts = nil, nil, 0
 	u.phase, u.reason, u.overdue, u.routed = Running, "", false, false
 	u.health, u.nextCheck = HealthView{}, time.Time{}
 	if release != "" {
 		u.st.Release = release
+		inst.Selected = t.selected
+		if inst.Selected && cfg.Update.SyncExe {
+			u.st.ExeSync = &exeSyncRecord{Release: release, Target: cfg.Exe, Status: "pending"}
+		}
 	}
 	go u.watch(p)
 	if err := u.save(); err != nil {
@@ -73,21 +94,6 @@ func occupied(port int, fallback error) error {
 		return err
 	}
 	return fallback
-}
-
-func portFree(port int) error {
-	busy, who := process.Listening(port)
-	if !busy {
-		return nil
-	}
-	if len(who) == 0 {
-		return fmt.Errorf("端口 %d 已被其他程序占用", port)
-	}
-	name := filepath.Base(who[0].Exe)
-	if who[0].Exe == "" {
-		name = "未知程序"
-	}
-	return fmt.Errorf("端口 %d 已被 %s 占用，进程号 %d", port, name, who[0].PID)
 }
 
 func (u *unit) waitFor(t *task, addrs []string) error {

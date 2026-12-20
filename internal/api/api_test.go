@@ -141,6 +141,40 @@ func TestAccess(t *testing.T) {
 	}
 }
 
+func TestStandaloneCopySettings(t *testing.T) {
+	e := setup(t)
+	if c, v := e.call("POST", "/api/setup", map[string]string{"password": pw}); c != 200 {
+		t.Fatal(c, v)
+	}
+	exe := filepath.Join(e.dir, "site.exe")
+	if err := os.WriteFile(exe, []byte("original"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p := map[string]any{
+		"name": "site", "exe": exe, "mode": "guard", "port": 8080, "args": []string{"--port={{port}}"},
+		"update": map[string]any{"enabled": true, "slots": []int{8081, 8082}, "sync_exe": true},
+	}
+	if c, v := e.call("POST", "/api/projects", p); c != 200 {
+		t.Fatal(c, v)
+	}
+	if c, v := e.call("GET", "/api/projects/site", nil); c != 200 || v["update"].(map[string]any)["sync_exe"] != true {
+		t.Fatalf("sync setting missing: %d, %v", c, v)
+	}
+	for _, op := range []string{"sync-exe", "sync-current"} {
+		path := "/api/projects/site/releases/unpublished/" + op
+		body := map[string]any{"exe": exe, "pid": 1, "started": 1234}
+		if c, _ := e.call("POST", path, body, header("Host", "10.0.0.5:17880")); c != 403 {
+			t.Fatalf("%s without change permission: %d", op, c)
+		}
+		if c, _ := e.call("POST", path, body); c != 400 {
+			t.Fatalf("%s accepted an unpublished version: %d", op, c)
+		}
+	}
+	if data, err := os.ReadFile(exe); err != nil || string(data) != "original" {
+		t.Fatal("saving the setting or rejecting a sync changed the original file")
+	}
+}
+
 func TestNewWebsiteChecks(t *testing.T) {
 	e := setup(t)
 	if c, v := e.call("POST", "/api/setup", map[string]string{"password": pw}); c != 200 {

@@ -1,24 +1,28 @@
 <script setup lang="ts">
-import { computed, ref, onBeforeUnmount } from 'vue'
-import { snap, session, go } from '../state'
-import { bytes, pct, since, until, needsAttention, status, time, modeName, modeTone } from '../fmt'
+import { computed, ref, onMounted, onBeforeUnmount } from 'vue'
+import { snap, session, go, usePanelClock, projectList as selection, latestActivity as latest, asking } from '../state'
+import { bytes, pct, since, needsAttention, projectProblem, status, time, modeName, modeTone } from '../fmt'
 import { get, type Entry, type View } from '../api'
 import Badge from '../parts/Badge.vue'
+import PortConflict from '../parts/PortConflict.vue'
 import Seg from '../parts/Seg.vue'
-import * as A from '../actions'
+import Pick from '../parts/Pick.vue'
+import ProjectActions from '../parts/ProjectActions.vue'
+import { findProjects, sortOptions, sortProjects } from '../projectList'
 
-const now = ref(Date.now())
-const latest = ref<Entry | null>(null)
+const now = usePanelClock()
+let closed = false
+let fetching = false
 async function loadLatest() {
-  latest.value = (await get<Entry[]>('audit?limit=1').catch(() => []))[0] || null
+  if (fetching) return
+  fetching = true
+  const rows = await get<Entry[]>('audit?limit=1').catch(() => null)
+  if (!closed && rows && session.value?.authed) latest.value = rows[0] || null
+  fetching = false
 }
 loadLatest()
-const clock = setInterval(() => (now.value = Date.now()), 1000)
 const feed = setInterval(loadLatest, 10000)
-onBeforeUnmount(() => {
-  clearInterval(clock)
-  clearInterval(feed)
-})
+onBeforeUnmount(() => { closed = true; clearInterval(feed) })
 
 const list = computed(() => snap.value?.projects || [])
 const isUp = (v: View) => ['running', 'online'].includes(v.phase)
@@ -34,16 +38,54 @@ const modes = computed(() =>
     .join(' · '),
 )
 
-const filter = ref('all')
+const input = ref<HTMLInputElement>()
+const matching = computed(() => findProjects(list.value, selection.query))
+const stopped = (v: View) => v.phase === 'stopped'
+const predicates: Record<string, (v: View) => boolean> = { up: isUp, bad: needsAttention, stopped }
 const filters = computed(() => [
-  { value: 'all', label: '全部', count: list.value.length },
-  { value: 'up', label: '运行中', count: up.value },
-  { value: 'bad', label: '需处理', count: bad.value },
+  { value: 'all', label: '全部', count: matching.value.length },
+  { value: 'up', label: '运行中', count: matching.value.filter(isUp).length },
+  { value: 'stopped', label: '已停止', count: matching.value.filter(stopped).length },
+  { value: 'bad', label: '需处理', count: matching.value.filter(needsAttention).length },
 ])
-// Projects that need attention come first; the rest keep their order.
 const shown = computed(() => {
-  const l = filter.value === 'up' ? list.value.filter(isUp) : filter.value === 'bad' ? list.value.filter(needsAttention) : list.value
-  return [...l.filter(needsAttention), ...l.filter(v => !needsAttention(v))]
+  const accept = predicates[selection.filter]
+  return sortProjects(accept ? matching.value.filter(accept) : matching.value, selection.sort, needsAttention)
+})
+function resetFilter() {
+  selection.query = ''
+  selection.filter = 'all'
+  input.value?.focus()
+}
+function shortcut(e: KeyboardEvent) {
+  if (e.key !== '/' || e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey || e.isComposing || asking.value || !input.value) return
+  if (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.closest('input, textarea, select, .pick.open'))) return
+  e.preventDefault()
+  input.value.focus()
+  input.value.select()
+}
+function openOnlyMatch(e: KeyboardEvent) {
+  if (!e.isComposing && selection.query.trim() && shown.value.length === 1) go('p/' + shown.value[0].id)
+}
+const screen = window.matchMedia('(max-width: 820px)')
+function overviewPref() { return screen.matches ? 'lp.stats.mobile' : 'lp.stats.desktop' }
+function statsVisible() {
+  const saved = localStorage.getItem(overviewPref())
+  return saved == null ? !screen.matches : saved === 'open'
+}
+const expanded = ref(statsVisible())
+function resize() { expanded.value = statsVisible() }
+function toggleStats() {
+  expanded.value = !expanded.value
+  localStorage.setItem(overviewPref(), expanded.value ? 'open' : 'closed')
+}
+onMounted(() => {
+  window.addEventListener('keydown', shortcut)
+  screen.addEventListener('change', resize)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', shortcut)
+  screen.removeEventListener('change', resize)
 })
 
 const sys = computed(() => snap.value?.system)
@@ -54,27 +96,21 @@ const width = (n: number | null | undefined) => ({ width: Math.min(100, n || 0) 
 const sub = (v: View) => [v.label, v.pid ? 'PID ' + v.pid : '', v.port ? ':' + v.port : ''].filter(Boolean).join(' · ') || '未运行'
 const projectName = (id?: string) => (id ? list.value.find(p => p.id === id)?.name || id : '')
 
-function problem(v: View): string {
-  if (v.overdue) return '停止请求已发出，但程序仍在运行。可以继续等待，或强制结束。'
-  if (v.old_overdue) return '有一个版本没有按时退出，请到“更新”页处理。'
-  if (v.phase === 'backoff') return `${v.reason || '已退出'}。${until(v.retry_at, now.value)}重试（第 ${v.failures} 次失败）`
-  if (v.phase === 'failed') return `${v.reason || '连续启动失败'}。${v.retry_at ? until(v.retry_at, now.value) + '再试一次' : ''}`
-  if (v.phase === 'unknown' || v.phase === 'offline') return v.reason || ''
-  if (v.health.status === 'bad') return '健康检查未通过：' + (v.health.message || '')
-  return ''
-}
-const busy = (v: View) => !!v.task
 </script>
 
 <template>
-  <div class="page-head">
+  <div class="page-head home-head">
     <div>
       <p class="eyebrow">项目总览<em>Overview</em></p>
-      <h1>{{ !snap ? '加载中' : bad ? `${bad} 个项目需要处理` : list.length ? '全部正常' : '还没有项目' }}</h1>
+      <h1>{{ !snap ? '加载中' : bad ? `${bad} 个项目需要处理` : !list.length ? '还没有项目' : up === list.length ? '全部项目运行中' : `${up} / ${list.length} 个项目运行中` }}</h1>
     </div>
+    <button class="sm push toggle-stats" :aria-expanded="expanded" aria-controls="system-stats" @click="toggleStats">
+      {{ expanded ? '收起概览' : '展开概览' }}
+      <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 6 5 5 5-5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
   </div>
 
-  <div class="stats num">
+  <div v-show="expanded" id="system-stats" class="stats num">
     <section class="card stat lead-stat accent">
       <div class="top">
         <p class="eyebrow">项目<em>Projects</em></p>
@@ -89,7 +125,6 @@ const busy = (v: View) => !!v.task
       </div>
       <div class="foot">
         <span>{{ modes || '暂无项目' }}</span>
-        <span v-if="bad" style="color:var(--warn)">{{ bad }} 个需要处理</span>
       </div>
     </section>
     <section class="card stat">
@@ -121,10 +156,25 @@ const busy = (v: View) => !!v.task
   </div>
 
   <section class="card">
-    <div class="card-head">
+    <div class="card-head list-toolbar">
       <h2>项目列表<em>Projects</em></h2>
-      <Seg v-if="list.length" v-model="filter" :options="filters" label="筛选项目" />
-      <button class="main push" :disabled="!session?.can_change" :title="session?.can_change ? '' : '远程变更未开启，请在服务器本机添加'" @click="go('new')">添加项目</button>
+      <template v-if="list.length">
+        <Seg v-model="selection.filter" :options="filters" label="筛选项目" />
+        <div class="list-find">
+          <div class="project-search">
+            <svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.8"/><path d="m12.3 12.3 5 5" stroke-linecap="round"/></svg>
+            <input ref="input" v-model="selection.query" type="search" placeholder="名称、端口或 PID" aria-label="搜索项目" aria-keyshortcuts="/" autocomplete="off"
+              title="按名称、版本、端口或 PID 搜索。按 / 聚焦，只有一个结果时按回车打开。" @keydown.enter="openOnlyMatch">
+            <kbd v-if="!selection.query">/</kbd>
+          </div>
+          <Pick v-model="selection.sort" :options="sortOptions" label="项目排序" />
+        </div>
+      </template>
+      <button class="main add-project" :disabled="!session?.can_change" :title="session?.can_change ? '' : '远程变更未开启，请在服务器本机添加'" @click="go('new')">添加项目</button>
+    </div>
+    <div v-if="list.length && (selection.query.trim() || selection.filter !== 'all')" class="filtered">
+      <span role="status">显示 {{ shown.length }} / {{ list.length }} 个项目</span>
+      <button class="link more" @click="resetFilter">清除筛选</button>
     </div>
     <p v-if="!snap" class="pad s">加载中…</p>
     <div v-else-if="!list.length" class="empty-state">
@@ -135,13 +185,17 @@ const busy = (v: View) => !!v.task
       <p class="s">填写名称和可执行文件即可开始自动守护。已经在运行、不想让面板启停的程序（如 Redis），选择“只看不动”。</p>
       <button v-if="session?.can_change" class="main" @click="go('new')">添加第一个项目</button>
     </div>
-    <table v-else class="stack">
-      <thead><tr><th>项目 / 版本</th><th>方式</th><th>状态</th><th class="r">处理器</th><th class="r">内存</th><th>已运行</th><th></th></tr></thead>
-      <tbody>
-        <tr v-for="v in shown" :key="v.id" :class="{ attn: needsAttention(v) }">
+    <div v-else-if="!shown.length" class="empty-state">
+      <h3>没有符合条件的项目</h3>
+      <p class="s">{{ matching.length ? '当前状态下没有匹配项目，可以切换到“全部”。' : '请检查项目名称、端口或 PID。' }}</p>
+    </div>
+    <table v-else class="stack projects" aria-label="项目列表">
+      <thead><tr><th>项目 / 版本</th><th>方式</th><th>状态</th><th class="r">处理器</th><th class="r">内存</th><th>已运行</th><th class="r">操作</th></tr></thead>
+      <tbody v-for="v in shown" :key="v.id" :class="{ attn: needsAttention(v) }">
+        <tr>
           <td class="wide">
             <div class="who-cell">
-              <span class="avatar" :class="'st-' + status(v).tone" aria-hidden="true">{{ v.name.slice(0, 1).toUpperCase() }}</span>
+              <span class="avatar" :class="'st-' + status(v).tone" aria-hidden="true">{{ Array.from(v.name)[0]?.toUpperCase() }}</span>
               <div>
                 <a :href="`#/p/${v.id}`"><b>{{ v.name }}</b></a>
                 <div class="sub">{{ sub(v) }}</div>
@@ -150,28 +204,17 @@ const busy = (v: View) => !!v.task
           </td>
           <td><span class="pill cn" :class="modeTone[v.mode]">{{ modeName[v.mode] }}</span></td>
           <td><Badge :v="v" /></td>
-          <template v-if="problem(v)">
-            <td colspan="3" class="wide s">{{ problem(v) }}</td>
-          </template>
+          <td v-if="projectProblem(v, now)" colspan="3" class="wide s">{{ projectProblem(v, now) }}</td>
           <template v-else>
             <td data-l="处理器" class="r num" :class="{ none: !v.pid }">{{ v.pid ? pct(v.cpu) : '—' }}</td>
             <td data-l="内存" class="r num" :class="{ none: !v.pid }">{{ v.pid ? bytes(v.mem) : '—' }}</td>
             <td data-l="已运行" class="num" :class="{ none: !v.started }">{{ v.started ? since(v.started, now) : '—' }}</td>
           </template>
-          <td class="wide">
-            <div class="acts">
-              <span v-if="v.task" class="s">{{ v.task.name }}…</span>
-              <button class="sm" @click="go(`p/${v.id}/logs`)">日志</button>
-              <template v-if="v.mode !== 'watch'">
-                <button v-if="v.updates" class="sm" @click="go(`p/${v.id}/update`)">更新</button>
-                <button v-if="v.overdue" class="sm danger" @click="A.kill(v)">强制结束</button>
-                <button v-else-if="!v.pid && !busy(v)" class="sm" :class="{ main: status(v).tone === 'bad' }" @click="A.start(v)">{{ v.phase === 'stopped' ? '启动' : '立即重试' }}</button>
-                <button v-else class="sm" :disabled="busy(v)" @click="A.restart(v)">重启</button>
-              </template>
-            </div>
-          </td>
+          <td class="wide"><ProjectActions :v="v" compact /></td>
         </tr>
-        <tr v-if="!shown.length"><td colspan="7" class="s">没有符合条件的项目</td></tr>
+        <tr v-if="v.port_conflict && v.phase !== 'resolving'" class="port-row">
+          <td colspan="7" class="wide"><PortConflict :v="v" /></td>
+        </tr>
       </tbody>
     </table>
     <div v-if="latest" class="card-foot">

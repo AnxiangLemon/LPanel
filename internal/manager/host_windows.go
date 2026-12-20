@@ -1,10 +1,14 @@
 package manager
 
 import (
+	"os"
 	"runtime"
 
 	"golang.org/x/sys/windows"
 )
+
+// Keep the temporary copy writable so it can be discarded if a rename fails.
+func setExePermissions(*os.File, os.FileInfo, os.FileMode) error { return nil }
 
 func hostArch() string {
 	// The panel itself may be running under WOW64 or x64 emulation.

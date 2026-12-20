@@ -9,7 +9,9 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -80,10 +82,12 @@ func New(dir, version string, panel *config.Panel, svc GateService, lg *log.Logg
 			}
 		}
 	}
+	// A resumed deployment can already need to check other projects' paths.
 	for _, p := range list {
-		u := &unit{m: m, id: p.ID, cfg: p}
+		m.units = append(m.units, &unit{m: m, id: p.ID, cfg: p})
+	}
+	for _, u := range m.units {
 		u.resume(routes)
-		m.units = append(m.units, u)
 	}
 	go m.loop()
 	return m, nil
@@ -96,6 +100,7 @@ func (m *Manager) Close() {
 		u.mu.Lock()
 		u.unschedule()
 		u.mu.Unlock()
+		u.copyWG.Wait()
 	}
 }
 
@@ -190,13 +195,19 @@ func (m *Manager) Start(id string, who store.Actor) error {
 	return m.with(id, func(u *unit) error { return u.start(who) })
 }
 func (m *Manager) Stop(id string, who store.Actor) error {
-	return m.with(id, func(u *unit) error { return u.stop(who) })
+	return m.with(id, func(u *unit) error { return u.stop(who, false) })
+}
+func (m *Manager) ClearFailure(id string, who store.Actor) error {
+	return m.with(id, func(u *unit) error { return u.stop(who, true) })
 }
 func (m *Manager) Restart(id string, who store.Actor) error {
 	return m.with(id, func(u *unit) error { return u.restart(who) })
 }
 func (m *Manager) Kill(id string, who store.Actor, old bool) error {
-	return m.with(id, func(u *unit) error { return u.kill(who, old) })
+	return m.KillIf(id, who, old, nil)
+}
+func (m *Manager) KillIf(id string, who store.Actor, old bool, target *KillTarget) error {
+	return m.with(id, func(u *unit) error { return u.kill(who, old, target) })
 }
 func (m *Manager) Cancel(id string) error {
 	return m.with(id, func(u *unit) error { return u.cancelTask() })
@@ -227,6 +238,22 @@ func (m *Manager) Project(id string) (config.Project, error) {
 	return u.cfg, nil
 }
 
+// A selected release provides the program after import. A different basename
+// clears that selection in configure, so it still needs a new source file.
+func (u *unit) hasManagedProgram(p config.Project) bool {
+	u.mu.Lock()
+	id, exe := u.st.Release, u.cfg.Exe
+	u.mu.Unlock()
+	if id == "" || filepath.Base(exe) != filepath.Base(p.Exe) {
+		return false
+	}
+	if _, err := u.release(id); err != nil {
+		return false
+	}
+	_, err := inspectProgram(u.exeIn(p, id))
+	return err == nil
+}
+
 // Put adds a project (empty ID) or replaces its settings.
 func (m *Manager) Put(p config.Project, who store.Actor) (string, error) {
 	m.saving.Lock()
@@ -249,9 +276,16 @@ func (m *Manager) Put(p config.Project, who store.Actor) (string, error) {
 	if err := p.Validate(); err != nil {
 		return "", err
 	}
+	if p.Update.Enabled && p.Update.SyncExe {
+		if err := validateExeTarget(m.Dir, p.Exe); err != nil {
+			return "", err
+		}
+	}
 	if p.Mode != config.Watch {
-		if st, err := os.Stat(p.Exe); err != nil || st.IsDir() {
-			return "", fmt.Errorf("找不到可执行文件：%s", p.Exe)
+		if u == nil || !p.Update.Enabled || !u.hasManagedProgram(p) {
+			if st, err := os.Stat(p.Exe); err != nil || st.IsDir() {
+				return "", fmt.Errorf("找不到可执行文件：%s", p.Exe)
+			}
 		}
 		if st, err := os.Stat(p.Workdir); err != nil || !st.IsDir() {
 			return "", fmt.Errorf("工作目录不存在：%s", p.Workdir)
@@ -291,14 +325,7 @@ func (m *Manager) Put(p config.Project, who store.Actor) (string, error) {
 			return "", err
 		}
 	} else {
-		u.mu.Lock()
-		before := u.cfg
-		u.mu.Unlock()
-		if err := u.configure(p); err != nil {
-			return "", err
-		}
-		if err := config.SaveProjects(m.Dir, list); err != nil {
-			u.configure(before)
+		if err := u.configure(p, func() error { return config.SaveProjects(m.Dir, list) }); err != nil {
 			return "", err
 		}
 		m.Changed()
@@ -307,10 +334,39 @@ func (m *Manager) Put(p config.Project, who store.Actor) (string, error) {
 	return p.ID, nil
 }
 
-// clash finds ports that two managed projects would fight over.
+// Even a deleted executable can be recreated by a sync. Check its directory
+// too, in case the same location is registered via different aliases.
+func sameProgramPath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	equal := func(a, b string) bool {
+		return a == b || runtime.GOOS == "windows" && strings.EqualFold(a, b)
+	}
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	if equal(a, b) {
+		return true
+	}
+	x, errX := os.Stat(a)
+	y, errY := os.Stat(b)
+	if errX == nil && errY == nil {
+		return os.SameFile(x, y)
+	}
+	if !equal(filepath.Base(a), filepath.Base(b)) {
+		return false
+	}
+	x, errX = os.Stat(filepath.Dir(a))
+	y, errY = os.Stat(filepath.Dir(b))
+	return errX == nil && errY == nil && os.SameFile(x, y)
+}
+
+// clash checks resources managed by two projects.
 func clash(a, b config.Project) error {
 	if a.Mode == config.Watch || b.Mode == config.Watch {
 		return nil
+	}
+	if (a.Update.Enabled && a.Update.SyncExe || b.Update.Enabled && b.Update.SyncExe) && sameProgramPath(a.Exe, b.Exe) {
+		return fmt.Errorf("同步主程序时不能与项目“%s”共用原程序路径", b.Name)
 	}
 	ports := func(p config.Project) []int {
 		if p.Port == 0 {
@@ -337,18 +393,6 @@ func (m *Manager) Remove(id string, who store.Actor) error {
 	if err != nil {
 		return err
 	}
-	u.mu.Lock()
-	if u.st.Next != nil && u.task == nil {
-		u.mu.Unlock()
-		return errUnresolved
-	}
-	if u.cfg.Mode != config.Watch && (u.proc != nil || u.retiring() || u.task != nil) {
-		u.mu.Unlock()
-		return errors.New("请先停止项目")
-	}
-	u.unschedule()
-	u.removed = true
-	u.mu.Unlock()
 	var list []config.Project
 	var rest []*unit
 	for _, o := range m.all() {
@@ -359,17 +403,37 @@ func (m *Manager) Remove(id string, who store.Actor) error {
 			rest = append(rest, o)
 		}
 	}
+	// Keep the retry timer valid until the removal is durable. A callback
+	// that has already fired waits here and checks the deadline again.
+	u.lockForChange()
+	if u.st.Next != nil && u.task == nil {
+		u.mu.Unlock()
+		return errUnresolved
+	}
+	if u.phase == Unknown {
+		u.mu.Unlock()
+		return errors.New(u.reason)
+	}
+	if u.awaitingChild() {
+		u.mu.Unlock()
+		return errChildPending
+	}
+	if u.cfg.Mode != config.Watch && (u.proc != nil || u.retiring() || u.task != nil || u.followListener()) {
+		u.mu.Unlock()
+		return errors.New("请先停止项目")
+	}
 	err = config.SaveProjects(m.Dir, list)
+	if err == nil {
+		u.unschedule()
+		u.removed = true
+	}
+	u.mu.Unlock()
 	if err == nil {
 		m.dropRoute(m.ctx, id)
 		os.Remove(u.statePath())
 		m.mu.Lock()
 		m.units = rest
 		m.mu.Unlock()
-	} else {
-		u.mu.Lock()
-		u.removed = false
-		u.mu.Unlock()
 	}
 	u.audit(who, "移除项目", err, u.cfg.Name)
 	m.Changed()

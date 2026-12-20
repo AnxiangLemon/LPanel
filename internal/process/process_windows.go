@@ -27,10 +27,14 @@ var (
 	procSystemTimes    = kernel32.NewProc("GetSystemTimes")
 	procMemoryStatus   = kernel32.NewProc("GlobalMemoryStatusEx")
 	procMemoryInfo     = kernel32.NewProc("K32GetProcessMemoryInfo")
+	procCritical       = kernel32.NewProc("IsProcessCritical")
 	procTCPTable       = iphlpapi.NewProc("GetExtendedTcpTable")
 )
 
-type sysProc struct{ h windows.Handle }
+type sysProc struct {
+	h       windows.Handle
+	managed bool
+}
 
 const access = windows.PROCESS_QUERY_LIMITED_INFORMATION | windows.SYNCHRONIZE | windows.PROCESS_TERMINATE
 
@@ -92,10 +96,11 @@ func openAs(pid int, rights uint32) (*Proc, error) {
 	default:
 		return nil, ErrUnknown
 	}
+	sys := sysProc{h: h, managed: rights&windows.PROCESS_TERMINATE != 0}
 	if ev, _ := windows.WaitForSingleObject(h, 0); ev == windows.WAIT_OBJECT_0 {
 		// Opened a process that has already ended. Its exit is still reported
 		// through Done so that a program that fails at once is handled normally.
-		p := &Proc{Identity: Identity{PID: pid}, StartedAt: time.Now(), done: make(chan struct{}), sys: sysProc{h}}
+		p := &Proc{Identity: Identity{PID: pid}, StartedAt: time.Now(), done: make(chan struct{}), sys: sys}
 		p.Start, _, _ = times(h)
 		p.Exe = image(h)
 		p.finish()
@@ -111,7 +116,7 @@ func openAs(pid int, rights uint32) (*Proc, error) {
 		Identity:  Identity{PID: pid, Start: c, Exe: image(h)},
 		StartedAt: time.Unix(0, c),
 		done:      make(chan struct{}),
-		sys:       sysProc{h},
+		sys:       sys,
 	}
 	runtime.AddCleanup(p, func(h windows.Handle) { windows.CloseHandle(h) }, h)
 	go func() {
@@ -157,6 +162,52 @@ func exeOf(pid int) string {
 	}
 	defer windows.CloseHandle(h)
 	return image(h)
+}
+
+func handleListener(port, pid int, expected *Identity) (Identity, error) {
+	id := Identity{PID: pid}
+	if pid <= 4 {
+		return id, errors.New("不能结束系统进程")
+	}
+	rights := uint32(windows.PROCESS_QUERY_LIMITED_INFORMATION | windows.SYNCHRONIZE)
+	if expected != nil {
+		rights |= windows.PROCESS_TERMINATE
+	}
+	h, err := windows.OpenProcess(rights, false, uint32(pid))
+	if err != nil {
+		return id, fmt.Errorf("无法打开占用进程 %d，请检查进程状态和系统权限：%w", pid, err)
+	}
+	defer windows.CloseHandle(h)
+	id.Start, _, _ = times(h)
+	id.Exe = image(h)
+	if err := confirmListener(port, id, expected); err != nil {
+		return id, err
+	}
+	if ev, _ := windows.WaitForSingleObject(h, 0); ev != uint32(windows.WAIT_TIMEOUT) {
+		return id, errListenerChanged
+	}
+	var critical uint32
+	if procCritical.Find() != nil {
+		return id, errors.New("当前系统无法检查关键进程")
+	}
+	if ok, _, err := procCritical.Call(uintptr(h), uintptr(unsafe.Pointer(&critical))); ok == 0 {
+		return id, fmt.Errorf("无法确认占用进程是否为关键进程：%w", err)
+	}
+	if critical != 0 {
+		return id, errors.New("不能结束系统关键进程")
+	}
+	if expected == nil {
+		return id, nil
+	}
+	if err := windows.TerminateProcess(h, 1); err != nil {
+		return id, fmt.Errorf("无法结束占用进程 %d：%w", pid, err)
+	}
+	if ev, err := windows.WaitForSingleObject(h, 5000); err != nil {
+		return id, fmt.Errorf("无法确认占用进程是否退出：%w", err)
+	} else if ev != windows.WAIT_OBJECT_0 {
+		return id, fmt.Errorf("等待占用进程 %d 退出超时", pid)
+	}
+	return id, nil
 }
 
 // Usage returns CPU time used so far and resident memory.
@@ -217,50 +268,135 @@ func RunInterrupt(arg string) int {
 
 // Kill ends the program and everything it started.
 func (p *Proc) Kill() error {
+	defer runtime.KeepAlive(p)
 	if p.Exited() {
 		return nil
 	}
-	children := descendants(p.PID, p.Start)
-	err := windows.TerminateProcess(p.sys.h, 1)
-	for _, h := range children {
-		windows.TerminateProcess(h, 1)
-		windows.CloseHandle(h)
+	children, err := p.descendants()
+	defer closeChildren(children)
+	if e := windows.TerminateProcess(p.sys.h, 1); e != nil && !p.Exited() {
+		return fmt.Errorf("无法结束进程：%w", e)
 	}
-	if err != nil && !p.Exited() {
-		return fmt.Errorf("无法结束进程：%w", err)
+	// TerminateProcess returns before handles, including listeners, close.
+	for i, child := range children {
+		children[i].err = windows.TerminateProcess(child.h, 1)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for _, child := range children {
+		ms := max(0, time.Until(deadline).Milliseconds())
+		if event, e := windows.WaitForSingleObject(child.h, uint32(ms)); event != windows.WAIT_OBJECT_0 {
+			cause := errors.Join(child.err, e)
+			if cause == nil {
+				cause = errors.New("等待退出超时")
+			}
+			err = errors.Join(err, fmt.Errorf("无法结束子进程 %d：%w", child.pid, cause))
+		}
+	}
+	return err
+}
+
+type childProcess struct {
+	pid int
+	h   windows.Handle
+	err error
+}
+
+func closeChildren(children []childProcess) {
+	for _, child := range children {
+		windows.CloseHandle(child.h)
+	}
+}
+
+// HasLiveChildren is a hint to delay a restart while a child starts up.
+// Only ListenerChild identifies a process the panel can take over.
+func (p *Proc) HasLiveChildren() bool {
+	children, _ := p.descendants()
+	defer closeChildren(children)
+	for _, child := range children {
+		if ev, _ := windows.WaitForSingleObject(child.h, 0); ev == uint32(windows.WAIT_TIMEOUT) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Proc) openChild(pid int) *Proc {
+	if !p.sys.managed {
+		return nil // Observe must not grant control over children.
+	}
+	children, _ := p.descendants()
+	defer closeChildren(children)
+	for _, child := range children {
+		if child.pid == pid {
+			// Its handle stays open until open has pinned the same PID.
+			q, _ := open(pid)
+			return q
+		}
 	}
 	return nil
 }
 
-// descendants opens the process tree below root. A child is only accepted when
-// it started after its parent, because Windows keeps stale parent PIDs.
-func descendants(root int, started int64) []windows.Handle {
+// Windows leaves the parent PID intact after exit. Pin every link and
+// verify the child's parent and creation time again on the opened handle:
+// the snapshot may already be stale, and old PIDs may have been reused.
+func (p *Proc) descendants() ([]childProcess, error) {
+	defer runtime.KeepAlive(p)
+	tree := parents()
+	if len(tree) == 0 {
+		return nil, errors.New("无法检查子进程")
+	}
 	kids := map[int][]int{}
-	for pid, ppid := range parents() {
+	for pid, ppid := range tree {
 		kids[ppid] = append(kids[ppid], pid)
 	}
-	var out []windows.Handle
-	var walk func(pid int, since int64)
-	walk = func(pid int, since int64) {
+	var out []childProcess
+	var failure error
+	var walk func(int, windows.Handle)
+	walk = func(pid int, parent windows.Handle) {
+		if len(kids[pid]) == 0 {
+			return
+		}
+		var created, exited, kernel, user windows.Filetime
+		if err := windows.GetProcessTimes(parent, &created, &exited, &kernel, &user); err != nil {
+			failure = errors.Join(failure, fmt.Errorf("无法确认进程 %d 的启动时间：%w", pid, err))
+			return
+		}
 		for _, k := range kids[pid] {
-			if k == pid {
+			if k == pid || k == p.PID {
 				continue
 			}
 			h, err := windows.OpenProcess(access, false, uint32(k))
 			if err != nil {
+				if !errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+					failure = errors.Join(failure, fmt.Errorf("无法检查子进程 %d：%w", k, err))
+				}
 				continue
 			}
+			var info windows.PROCESS_BASIC_INFORMATION
+			err = windows.NtQueryInformationProcess(h, windows.ProcessBasicInformation, unsafe.Pointer(&info), uint32(unsafe.Sizeof(info)), nil)
 			c, _, ok := times(h)
-			if !ok || c < since {
+			if err != nil || !ok {
+				failure = errors.Join(failure, fmt.Errorf("无法确认子进程 %d 的身份", k))
 				windows.CloseHandle(h)
 				continue
 			}
-			out = append(out, h)
-			walk(k, c)
+			if int(info.InheritedFromUniqueProcessId) != pid || c < created.Nanoseconds() || ticks(exited) != 0 && c > exited.Nanoseconds() {
+				windows.CloseHandle(h)
+				continue
+			}
+			out = append(out, childProcess{pid: k, h: h})
+			walk(k, h)
 		}
 	}
-	walk(root, started)
-	return out
+	walk(p.PID, p.sys.h)
+	return out, failure
+}
+
+// ListenerAncestors is only a reason to block termination. A snapshot may
+// include stale parent PIDs and must never grant control of a process.
+func ListenerAncestors(pid int) (map[int]bool, error) {
+	tree := parents()
+	return ancestorSet(pid, tree[pid], func(k int) int { return tree[k] })
 }
 
 func parents() map[int]int {
@@ -277,8 +413,9 @@ func parents() map[int]int {
 	return out
 }
 
-func listeners(port int) ([]int, bool) {
+func findListeners(port int, strict bool) ([]int, bool) {
 	var pids []int
+	matched := false
 	seen := map[int]bool{}
 	for _, fam := range []struct {
 		af      uintptr
@@ -293,12 +430,21 @@ func listeners(port int) ([]int, bool) {
 	} {
 		b := tcpTable(fam.af)
 		if len(b) < 4 {
+			if strict {
+				return nil, true // incomplete enumeration, never assume a free port
+			}
 			continue
 		}
 		n := int(*(*uint32)(unsafe.Pointer(&b[0])))
 		for i := 0; i < n && 4+(i+1)*fam.row <= len(b); i++ {
 			r := b[4+i*fam.row:]
-			if int(r[fam.portOff])<<8|int(r[fam.portOff+1]) != port || !relevant(net.IP(r[fam.ipOff:fam.ipOff+fam.ipLen])) {
+			if int(r[fam.portOff])<<8|int(r[fam.portOff+1]) != port {
+				continue
+			}
+			// In strict mode another address can veto a choice, never create one.
+			if relevant(net.IP(r[fam.ipOff : fam.ipOff+fam.ipLen])) {
+				matched = true
+			} else if !strict {
 				continue
 			}
 			pid := int(*(*uint32)(unsafe.Pointer(&r[fam.pidOff])))
@@ -308,7 +454,10 @@ func listeners(port int) ([]int, bool) {
 			}
 		}
 	}
-	return pids, len(pids) > 0
+	if !matched {
+		return nil, false
+	}
+	return pids, true
 }
 
 func tcpTable(af uintptr) []byte {

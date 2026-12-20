@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"regexp"
@@ -62,6 +63,37 @@ func app() {
 	}
 	b = nil
 	fmt.Println("starting", ver, "port", os.Getenv("PORT"))
+	// Register before signalling readiness. Windows sends Ctrl+C to the
+	// whole console, including a child still waiting to bind its socket.
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	if mode == "launcher" || mode == "wrapper" || mode == "restart" {
+		if os.Getenv("LPANEL_LISTENER") == "" {
+			cmd := exec.Command(self)
+			cmd.Env = append(os.Environ(), "LPANEL_LISTENER=1")
+			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+			if err := cmd.Start(); err != nil {
+				os.Exit(10)
+			}
+			os.WriteFile("listener.pid", fmt.Appendf(nil, "%d", cmd.Process.Pid), 0o600)
+			if mode != "launcher" {
+				<-stop
+			}
+			os.Exit(0)
+		}
+		// Bound the lifetime even when the tested manager fails to find us.
+		time.AfterFunc(20*time.Second, func() { os.Exit(11) })
+		if mode != "wrapper" {
+			os.WriteFile("child-ready", nil, 0o600)
+			for {
+				if _, err := os.Stat("listen-now"); err == nil {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
+		mode = "stubborn"
+	}
 	if mode == "crash" {
 		fmt.Println("ERROR cannot start")
 		os.Exit(7)
@@ -119,8 +151,6 @@ func app() {
 		io.Copy(w, r.Body)
 	})
 	srv := &http.Server{Addr: "127.0.0.1:" + os.Getenv("PORT"), Handler: mux}
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		for os.Getenv("STOPFILE") == "1" {
 			if _, err := os.Stat(filepath.Join(filepath.Dir(self), "stop-"+*id+".request")); err == nil {

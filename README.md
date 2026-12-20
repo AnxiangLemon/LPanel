@@ -102,9 +102,20 @@ Removing a project keeps its program files, logs and uploaded versions.
 A few fixed rules:
 
 - A project you stopped stays stopped after the panel or the server restarts.
+- Select **停止重试** (Stop retrying) in the project list to cancel a pending start. You can also edit or remove a project while it retries. Guard uses the new settings on the next attempt. Switching to Manual or Watch only cancels retries.
 - A failed health check is reported, never acted on.
-- To stop a program, the panel sends Ctrl+C (SIGTERM on Linux) or writes a stop file; if it does not exit in time, you decide whether to force it. A candidate version that failed its checks or was cancelled before taking traffic is forced to exit 15 seconds after being asked.
-- A program is not started while another process holds its port. When the panel can tell which process that is, it shows the PID.
+- To stop a program, the panel sends Ctrl+C (SIGTERM on Linux) or writes a stop file. You can confirm **强制结束** (Force stop) while waiting for exit, after a timeout or if the notification fails. You can also force a stop directly from the project page. Check the PID first, as unsaved work may be lost. A candidate version that failed its checks or was cancelled before taking traffic is forced to exit 15 seconds after being asked.
+- Guard pauses after three consecutive port conflicts. Automatic retries never terminate the listener. You can free the port or change the settings, then choose **立即重试** (Retry now) or **启动** (Start). **标为已停止** (Mark stopped) only clears the warning.
+- With permission to change projects, you can review the listener’s full executable path, PID and port in the project list or details. If it is safe to interrupt the program, select **结束占用并启动** (End listener and start) and confirm. LPanel verifies the process identity and port again, force-stops only the confirmed process, then starts the project once the port is free. **Unsaved data may be lost.**
+- A change of listener requires a fresh confirmation. LPanel blocks termination and explains why if it cannot verify a unique listener and full path, if the OS lacks the required support (such as `pidfd` on Linux), or if the listener is identified as belonging to the panel, the gate or another project.
+- For projects that listen directly on a port, if a launcher exits with children still running, the panel allows up to 10 seconds for a single verified child to bind the port. It can then manage that child. On Linux, the panel checks the session and the reserved environment variable `LPANEL_RUN_ID`. Programs that detach or clear their environment may need to be configured to run in the foreground.
+
+### Everyday controls
+
+- Press `/` in the project list to search by name, port, PID or executable filename. Combine terms such as `orders 8080`. With one result, press Enter to open it. Returning to the list restores the search, filters, sort order and scroll position within the session.
+- System stats start collapsed on phones. Use **展开概览** (Expand overview) to show them. The browser remembers separate preferences for narrow and wide screens.
+- Press `Ctrl+S` or `⌘S` inside the project form to save. Validation opens the relevant section and focuses the field that needs attention. When editing a project, **还原修改** (Revert edits) restores the last saved settings.
+- Scroll up in a log to pause following it. Select **回到底部** (Jump to bottom) or focus the log and press `End` to resume. Press `Esc` to leave search results. The **项目记录** (Project history) link on the overview opens the audit log for that project.
 
 ## Adding a website
 
@@ -132,7 +143,7 @@ Both kinds of website are checked by requesting `/` and expecting HTTP 200. If t
 
 ### Releasing a version
 
-1. Open the project's **更新** (Update) page and check the server's OS and architecture. Choose a program file or a ZIP, add an optional note and click **上传** (Upload). In a ZIP, the main program must have the same name as the registered one and sit at the root or in a single top-level folder.
+1. Open the project's **更新** (Update) page and check the server's OS and architecture. Choose a single program file, ZIP archive or 7z archive (up to 2 GB), add an optional note and click **上传** (Upload). A single file takes the registered program name. Use an unencrypted, single-volume archive with the program at its root or in its only top-level folder. The panel prefers the registered filename and can rename a single candidate automatically. If the archive contains multiple candidates, give the main program its registered name before packaging.
 2. When the upload is done, click **切换到这个版本** (Switch to this version) in the version list. Uploading the same file again reuses the existing version. **Uploading alone never switches the running site.**
 3. Follow the switch. To roll back, pick an earlier version and click **回退到这个版本** (Roll back to this version). If the project is stopped, picking a version starts it.
 
@@ -150,8 +161,19 @@ If a check fails before the switch, the old version simply keeps serving. If the
 - **Large uploads or downloads:** under **设置 → 平滑更新 → 等待请求完成** (Settings → Rollout → Wait for requests) pick 30 s (default), 2 min or 5 min, or enter 1–3600 s. Both directions of a switch share this limit. A version is asked to exit as soon as its requests finish; longer requests may still be cut off. For slow-starting versions, change **高级选项 → 新版启动时限** (Advanced → Start limit) instead. Neither change needs a restart; both apply from the next update.
 - **Check the platform before uploading.** The **更新** (Update) page shows Windows or Linux, x64 or ARM64. The panel reads the program header on first import, upload, reuse and switch, and refuses a program built for another OS or a clearly incompatible architecture. Older versions without a recorded platform can still be chosen and are checked before switching. Scripts, 32-bit compatibility layers, runtimes and other dependencies are only proven by actually starting and passing the readiness check.
 - A version waiting to exit holds its internal port; the next update can start once it is gone. If the panel cannot tell where traffic goes, it keeps both processes and pauses releases: check the gate and process permissions, then restart the panel.
-- The 3 most recent versions are kept, unused uploads included. The current version, the previous one and any file still in use are kept on top of that. A rollback swaps the program only — configuration and databases stay as they are.
+- The panel stores and runs each version in `releases/<project ID>/<version ID>/`. The first automatic import copies only the registered program. After import, you may delete the original executable as long as the selected release is intact. Keep the registered path, filename and working directory. Saving settings, restarting, deploying and rolling back use managed releases. Provide a file at the registered path if changing the program name or disabling rolling updates.
+- All versions use the project's working directory, which defaults to the original program's folder. Programs that read configuration from the working directory share that file. If your program looks for configuration next to the executable, include it in each archive.
+- By default the panel keeps the 3 most recent versions, including unused uploads, plus the current version, the previous one and any files still in use. Rolling back starts the older version without undoing changes to shared configuration or databases.
 - Your site handles its own login state, static-asset compatibility, database migrations and de-duplication of background jobs. Long-lived connections such as WebSockets may drop; the application reconnects and catches up.
+
+### Running the program independently
+
+Under **设置 → 平滑更新**, enable **同步到原程序路径** (`sync_exe = true`, off by default). Saving settings leaves the original file alone.
+
+- **Sync now**. On the **更新** page, find **原程序同步**, click **立即同步当前版本** and confirm the version and destination. This replaces or recreates the original program with the version serving traffic, even if newer uploads exist. It requires permission to change the project. Wait for any startup or switch to finish. No new upload, deployment or restart is needed.
+- **Automatic sync**. Each successful switch or rollback copies the program to the original path. If you select another version while stopped, copying waits until the version passes its checks and receives traffic. Importing the original program, uploading a file or restarting the project leaves the original path alone.
+
+Check the sync result on the **更新** page before launching the standalone copy. Only the main program is copied. Keep the required configuration, libraries and resources available, check execute permissions for the standalone account and supply any arguments and environment variables the program needs. To take over from the panel, stop the managed project first and check that its port is free. If a locked file or a permissions error prevents copying, the deployed site keeps serving. Resolve the issue and click **重试同步** to retry.
 
 ### Example configuration
 
@@ -224,7 +246,7 @@ tls_cert = ""                      # certificate and key paths enable HTTPS
 tls_key = ""
 ```
 
-With `allow_remote_changes = false`, remote users can still start, stop and restart projects, read logs, and switch between versions already uploaded.
+With `allow_remote_changes = false`, remote users can still start, stop and restart projects, read logs, and switch between versions already uploaded. Port conflict warnings hide the full path from remote users, and **结束占用并启动** (End listener and start) is available only on the server itself.
 
 > [!CAUTION]
 > Plain HTTP is not encrypted. Use remote access only on a private network or VPN, or configure `tls_cert` and `tls_key`. With remote changes on, the panel password is enough to run any program on the server.

@@ -54,9 +54,10 @@ func (s *Server) Handler() http.Handler {
 
 	user("POST /api/projects/{id}/start", s.op(s.M.Start))
 	user("POST /api/projects/{id}/stop", s.op(s.M.Stop))
+	user("POST /api/projects/{id}/clear-failure", s.op(s.M.ClearFailure))
 	user("POST /api/projects/{id}/restart", s.op(s.M.Restart))
-	user("POST /api/projects/{id}/kill", s.op(func(id string, a store.Actor) error { return s.M.Kill(id, a, false) }))
-	user("POST /api/projects/{id}/kill-old", s.op(func(id string, a store.Actor) error { return s.M.Kill(id, a, true) }))
+	user("POST /api/projects/{id}/kill", s.kill(false))
+	user("POST /api/projects/{id}/kill-old", s.kill(true))
 	user("POST /api/projects/{id}/cancel", s.op(func(id string, _ store.Actor) error { return s.M.Cancel(id) }))
 	user("GET /api/projects/{id}/history", func(_ http.ResponseWriter, r *http.Request) (any, error) { return s.M.History(r.PathValue("id")) })
 	user("GET /api/projects/{id}/logs", s.logTail)
@@ -75,11 +76,16 @@ func (s *Server) Handler() http.Handler {
 	})
 
 	change("GET /api/projects/{id}", s.project) // environment values may be secret
+	change("POST /api/projects/{id}/resolve-port", s.resolvePort)
 	change("POST /api/projects", s.save)
 	change("PUT /api/projects/{id}", s.save)
 	change("DELETE /api/projects/{id}", s.op(s.M.Remove))
 	change("POST /api/projects/{id}/forget", s.op(s.M.Forget))
 	change("POST /api/projects/{id}/releases", s.upload)
+	change("POST /api/projects/{id}/releases/{rid}/sync-current", s.syncCurrent)
+	change("POST /api/projects/{id}/releases/{rid}/sync-exe", func(_ http.ResponseWriter, r *http.Request) (any, error) {
+		return nil, s.M.RetryExeSync(r.PathValue("id"), who(r), r.PathValue("rid"))
+	})
 	change("DELETE /api/projects/{id}/releases/{rid}", func(_ http.ResponseWriter, r *http.Request) (any, error) {
 		return nil, s.M.DeleteRelease(r.PathValue("id"), who(r), r.PathValue("rid"))
 	})
@@ -203,6 +209,35 @@ func (s *Server) op(f func(string, store.Actor) error) handler {
 	return func(_ http.ResponseWriter, r *http.Request) (any, error) { return nil, f(r.PathValue("id"), who(r)) }
 }
 
+func (s *Server) resolvePort(w http.ResponseWriter, r *http.Request) (any, error) {
+	var input struct {
+		Token string `json:"token"`
+	}
+	if err := read(w, r, &input); err != nil {
+		return nil, err
+	}
+	if input.Token == "" {
+		return nil, errors.New("请先核对并确认占用端口的进程")
+	}
+	return nil, s.M.ResolvePort(r.PathValue("id"), who(r), input.Token)
+}
+
+func (s *Server) kill(old bool) handler {
+	return func(w http.ResponseWriter, r *http.Request) (any, error) {
+		if r.ContentLength == 0 { // clients predating instance confirmation
+			return nil, s.M.Kill(r.PathValue("id"), who(r), old)
+		}
+		var target manager.KillTarget
+		if err := read(w, r, &target); err != nil {
+			return nil, err
+		}
+		if target.PID <= 0 || target.Started <= 0 {
+			return nil, errors.New("请确认要结束的进程号和启动时间")
+		}
+		return nil, s.M.KillIf(r.PathValue("id"), who(r), old, &target)
+	}
+}
+
 func (s *Server) session(_ http.ResponseWriter, r *http.Request) (any, error) {
 	v := map[string]any{"setup": s.Auth.NeedsSetup(), "local": local(r), "authed": false}
 	if s.Auth.Valid(token(r)) {
@@ -312,6 +347,18 @@ func (s *Server) save(w http.ResponseWriter, r *http.Request) (any, error) {
 	return map[string]string{"id": id}, err
 }
 
+func (s *Server) syncCurrent(w http.ResponseWriter, r *http.Request) (any, error) {
+	var input struct {
+		Exe     string `json:"exe"`
+		PID     int    `json:"pid"`
+		Started int64  `json:"started"`
+	}
+	if err := read(w, r, &input); err != nil {
+		return nil, err
+	}
+	return nil, s.M.SyncCurrentExe(r.PathValue("id"), who(r), r.PathValue("rid"), input.Exe, input.PID, input.Started)
+}
+
 func (s *Server) upload(_ http.ResponseWriter, r *http.Request) (any, error) {
 	q := r.URL.Query()
 	name := path.Base(strings.ReplaceAll(q.Get("name"), `\`, "/"))
@@ -411,6 +458,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	changed, stop := s.M.Subscribe()
 	defer stop()
 	send, t := stream(w), token(r)
+	canChange := s.canChange(r)
 	ping := time.NewTicker(20 * time.Second) // proxies and mobile networks drop quiet connections
 	defer ping.Stop()
 	for {
@@ -420,7 +468,16 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-ping.C:
 		case <-changed:
-			v = s.M.Snapshot()
+			snap := s.M.Snapshot()
+			if !canChange {
+				for _, project := range snap.Projects {
+					if c := project.Conflict; c != nil {
+						c.Token, c.Exe = "", ""
+						c.Blocked = "查看完整路径和结束占用进程需要项目变更权限"
+					}
+				}
+			}
+			v = snap
 		}
 		if !s.Auth.Valid(t) || !send(v, "") {
 			return

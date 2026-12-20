@@ -92,19 +92,23 @@ func (u *unit) deploy(who store.Actor, rid string) error {
 		name = "回退到 " + rel.Label
 	}
 	if u.proc == nil && u.task == nil {
-		// Nothing is running: choose the version and start normally.
-		if rid != u.st.Release {
+		// Select and start under one lock. startLocked persists the selection
+		// with the desired state. No copy is made until this run gets traffic.
+		before := u.st
+		changed := rid != u.st.Release
+		if changed {
 			u.st.Previous, u.st.Release = u.st.Release, rid
+			u.st.ExeSync = nil
 		}
-		err := u.save()
-		u.mu.Unlock()
-		if err != nil {
+		if err := u.startLocked(who); err != nil {
+			u.st = before
+			u.mu.Unlock()
 			return err
 		}
-		rel.Deployed = time.Now()
-		u.saveRelease(rel)
+		u.task.selected = changed
+		u.mu.Unlock()
 		u.audit(who, name, nil, "")
-		return u.start(who)
+		return nil
 	}
 	defer u.mu.Unlock()
 	if u.proc != nil && (u.st.Cur.Slot < 0 || u.pending()) {
@@ -263,7 +267,7 @@ func (u *unit) switchOver(cfg *config.Project, rel Release, p *process.Proc, nex
 	if oldProc == nil || oldProc.Exited() {
 		u.st.Old = nil
 	}
-	if err := u.save(); err != nil {
+	if err := u.commitDeployment(store.System); err != nil {
 		// Traffic already goes to the new version, so running on with the old
 		// record would be worse than trying to save again later.
 		u.m.log.Printf("%s：更新已生效，但状态没有写入磁盘（此前版本 %s）", cfg.ID, before.Release)

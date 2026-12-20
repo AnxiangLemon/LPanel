@@ -3,7 +3,9 @@ package process
 import (
 	"bufio"
 	"bytes"
+	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -17,7 +19,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-type sysProc struct{}
+type sysProc struct{ session int }
+
+const runEnv = "LPANEL_RUN_ID="
 
 // InterruptCommand exists only so that main can be shared between systems.
 const InterruptCommand = "__interrupt"
@@ -27,6 +31,8 @@ func RunInterrupt(string) int { return 2 }
 const clockTick = 100 // USER_HZ, fixed on every architecture Go supports
 
 func start(cmd *exec.Cmd) (*Proc, error) {
+	runID := rand.Text()
+	cmd.Env = append(cmd.Env, runEnv+runID)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		return nil, err
@@ -37,6 +43,7 @@ func start(cmd *exec.Cmd) (*Proc, error) {
 		cmd.Wait()
 		return nil, err
 	}
+	p.RunID = runID
 	go func() {
 		cmd.Wait()
 		if st := cmd.ProcessState; st != nil {
@@ -54,14 +61,58 @@ func start(cmd *exec.Cmd) (*Proc, error) {
 // not compared here: a start script may have replaced itself with exec, and
 // PID, start time and boot id already single out one process.
 func Attach(id Identity) (*Proc, error) {
-	p, err := Observe(id.PID)
+	p, err := read(id.PID)
 	if err != nil {
 		return nil, err
 	}
 	if p.Start != id.Start || p.Boot != id.Boot {
 		return nil, ErrGone
 	}
+	p.RunID = id.RunID
+	p.watch()
 	return p, nil
+}
+
+// HasLiveChildren is a hint to delay a restart while a child starts up.
+// Session membership alone is never enough to take over the listener.
+func (p *Proc) HasLiveChildren() bool {
+	if p.sys.session <= 1 {
+		return false
+	}
+	for _, pid := range pids() {
+		if sid, err := unix.Getsid(pid); err != nil || sid != p.sys.session || pid == p.PID {
+			continue
+		}
+		st, err := stat(pid)
+		if err == nil && st.session == p.sys.session && st.start >= p.Start && st.state != "Z" && st.state != "X" {
+			return true
+		}
+	}
+	return false
+}
+
+// Linux reparents an orphan immediately. Only accept an inherited launch
+// marker in the same private session; either check alone could be stale.
+func (p *Proc) openChild(pid int) *Proc {
+	if p.RunID == "" || p.Boot == "" || p.sys.session <= 0 {
+		return nil
+	}
+	child, err := read(pid)
+	if err != nil || child.sys.session != p.sys.session || child.Boot != p.Boot || child.Start < p.Start {
+		return nil
+	}
+	env, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
+	if err != nil {
+		return nil
+	}
+	for item := range bytes.SplitSeq(env, []byte{0}) {
+		if string(item) == runEnv+p.RunID && same(child.Identity) {
+			child.RunID = p.RunID
+			child.watch()
+			return child
+		}
+	}
+	return nil
 }
 
 // Observe opens a running program that is not a child of the panel.
@@ -70,9 +121,14 @@ func Observe(pid int) (*Proc, error) {
 	if err != nil {
 		return nil, err
 	}
+	p.watch()
+	return p, nil
+}
+
+func (p *Proc) watch() {
 	go func() {
 		defer close(p.done)
-		if fd, err := unix.PidfdOpen(pid, 0); err == nil {
+		if fd, err := unix.PidfdOpen(p.PID, 0); err == nil {
 			defer unix.Close(fd)
 			if same(p.Identity) {
 				for {
@@ -88,7 +144,6 @@ func Observe(pid int) (*Proc, error) {
 			time.Sleep(time.Second)
 		}
 	}()
-	return p, nil
 }
 
 func same(id Identity) bool {
@@ -107,15 +162,17 @@ func read(pid int) (*Proc, error) {
 		Identity:  Identity{PID: pid, Start: st.start, Boot: strings.TrimSpace(string(boot)), Exe: exeOf(pid)},
 		StartedAt: time.Now().Add(-up + time.Duration(st.start)*time.Second/clockTick),
 		done:      make(chan struct{}),
+		sys:       sysProc{session: st.session},
 	}, nil
 }
 
 type procStat struct {
-	state string
-	ppid  int
-	cpu   uint64
-	start int64
-	rss   uint64
+	state   string
+	ppid    int
+	session int
+	cpu     uint64
+	start   int64
+	rss     uint64
 }
 
 func stat(pid int) (procStat, error) {
@@ -128,7 +185,7 @@ func stat(pid int) (procStat, error) {
 		return procStat{}, ErrGone
 	}
 	n := func(i int) uint64 { v, _ := strconv.ParseUint(f[i], 10, 64); return v }
-	return procStat{f[0], int(n(1)), n(11) + n(12), int64(n(19)), n(21) * uint64(os.Getpagesize())}, nil
+	return procStat{f[0], int(n(1)), int(n(3)), n(11) + n(12), int64(n(19)), n(21) * uint64(os.Getpagesize())}, nil
 }
 
 func uptime() time.Duration {
@@ -141,6 +198,69 @@ func uptime() time.Duration {
 func exeOf(pid int) string {
 	s, _ := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
 	return strings.TrimSuffix(s, " (deleted)")
+}
+
+func handleListener(port, pid int, expected *Identity) (Identity, error) {
+	// A PID alone is not a safe target for an externally launched process.
+	// No fallback to kill(2) on kernels without pidfd support.
+	fd, openErr := unix.PidfdOpen(pid, 0)
+	if openErr == nil {
+		defer unix.Close(fd)
+	}
+	p, err := read(pid)
+	if err != nil {
+		// A failed /proc read does not prove that the port is free.
+		return Identity{PID: pid}, fmt.Errorf("无法读取占用进程 %d 的信息：%w", pid, ErrUnknown)
+	}
+	id := p.Identity
+	if openErr != nil {
+		return id, fmt.Errorf("无法安全定位占用进程，请检查系统权限和 pidfd 支持：%w", openErr)
+	}
+	if id.Boot == "" {
+		return id, errors.New("无法读取系统启动标识")
+	}
+	if err := confirmListener(port, id, expected); err != nil {
+		return id, err
+	}
+	// A container's init can have an ordinary PID in our namespace.
+	status, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	_, rest, ok := bytes.Cut(status, []byte("\nNSpid:"))
+	line, _, _ := bytes.Cut(rest, []byte("\n"))
+	ns := bytes.Fields(line)
+	if err != nil || !ok || len(ns) == 0 {
+		return id, errors.New("无法检查占用进程的 PID 命名空间")
+	}
+	if string(ns[len(ns)-1]) == "1" {
+		return id, errors.New("不能结束系统或容器的初始化进程")
+	}
+	if err := unix.PidfdSendSignal(fd, 0, nil, 0); err != nil {
+		return id, fmt.Errorf("无法操作占用进程，请检查进程状态和系统权限：%w", err)
+	}
+	// A process can replace its executable without changing PID or start time.
+	if exeOf(pid) != id.Exe {
+		return id, errListenerChanged
+	}
+	if expected == nil {
+		return id, nil
+	}
+	if err := unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0); err != nil {
+		return id, fmt.Errorf("无法结束占用进程 %d：%w", pid, err)
+	}
+	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		_, err := unix.Poll(poll, max(0, int(time.Until(deadline).Milliseconds())))
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return id, fmt.Errorf("无法确认占用进程是否退出：%w", err)
+		}
+		if poll[0].Revents&unix.POLLIN != 0 {
+			return id, nil
+		}
+		break
+	}
+	return id, fmt.Errorf("等待占用进程 %d 退出超时", pid)
 }
 
 func (p *Proc) Usage() (time.Duration, uint64, bool) {
@@ -165,10 +285,28 @@ func (p *Proc) Interrupt() error { return p.signal(p.PID, syscall.SIGTERM) }
 
 // Kill ends the whole session group the program was started in.
 func (p *Proc) Kill() error {
-	if g, err := syscall.Getpgid(p.PID); err == nil && g == p.PID {
-		return p.signal(-p.PID, syscall.SIGKILL)
+	// An adopted listener can still be in the original launcher's group.
+	if g, err := syscall.Getpgid(p.PID); err == nil && g > 1 && (g == p.PID || p.RunID != "" && g == p.sys.session) {
+		return p.signal(-g, syscall.SIGKILL)
 	}
 	return p.signal(p.PID, syscall.SIGKILL)
+}
+
+// ListenerAncestors is only a reason to block termination. After reparenting
+// the private session still identifies the original launcher to protect.
+func ListenerAncestors(pid int) (map[int]bool, error) {
+	st, err := stat(pid)
+	if err != nil {
+		return nil, fmt.Errorf("无法确认占用进程的父进程：%w", err)
+	}
+	out, err := ancestorSet(pid, st.ppid, func(k int) int {
+		parent, _ := stat(k)
+		return parent.ppid
+	})
+	if err == nil && st.session > 0 && st.session != pid {
+		out[st.session] = true
+	}
+	return out, err
 }
 
 func parents() map[int]int {
@@ -197,11 +335,15 @@ func pids() []int {
 	return out
 }
 
-func listeners(port int) ([]int, bool) {
+func findListeners(port int, strict bool) ([]int, bool) {
 	inodes := map[string]bool{}
+	matched := false
 	for _, name := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
 		f, err := os.Open(name)
 		if err != nil {
+			if strict && !os.IsNotExist(err) {
+				return nil, true
+			}
 			continue
 		}
 		sc := bufio.NewScanner(f)
@@ -212,24 +354,45 @@ func listeners(port int) ([]int, bool) {
 				continue
 			}
 			addr, hexPort, _ := strings.Cut(c[1], ":")
-			if n, _ := strconv.ParseInt(hexPort, 16, 32); int(n) == port && relevant(procIP(addr)) {
-				inodes["socket:["+c[9]+"]"] = true
+			if n, _ := strconv.ParseInt(hexPort, 16, 32); int(n) != port {
+				continue
 			}
+			// In strict mode another address can veto a choice, never create one.
+			if relevant(procIP(addr)) {
+				matched = true
+			} else if !strict {
+				continue
+			}
+			inodes["socket:["+c[9]+"]"] = true
 		}
 		f.Close()
+		if strict && sc.Err() != nil {
+			return nil, true
+		}
 	}
-	if len(inodes) == 0 {
+	if !matched {
 		return nil, false
 	}
 	var out []int
+	seen := map[string]bool{}
 	for _, pid := range pids() {
 		fds, _ := filepath.Glob(fmt.Sprintf("/proc/%d/fd/*", pid))
+		found := false
 		for _, fd := range fds {
 			if l, err := os.Readlink(fd); err == nil && inodes[l] {
-				out = append(out, pid)
-				break
+				found = true
+				if !strict {
+					break
+				}
+				seen[l] = true
 			}
 		}
+		if found {
+			out = append(out, pid)
+		}
+	}
+	if strict && len(seen) != len(inodes) {
+		return nil, true
 	}
 	return out, true
 }

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { preset, projectFields, readProject, rolloutSeconds, suggestedSlots, withWebsitePort } from '../src/projectForm.ts'
+import { errorField, preset, projectFields, projectForSave, readProject, rolloutSeconds, shouldConfirmExeSync, suggestedSlots, withWebsitePort } from '../src/projectForm.ts'
 
 test('rollout timers accept custom durations without truncating partial values', () => {
   for (const s of ['1', '90', '3600']) assert.equal(rolloutSeconds(s, '等待时间'), Number(s))
@@ -46,6 +46,27 @@ const legacy = {
   stop: { method: 'signal', file: '', timeout: 30 }, logs: { files: null, discard: false },
   update: { enabled: true, slots: [8081, 8082], public: false, block: null, keep: 3, start_timeout: 60, drain_timeout: 30 },
 }
+
+test('syncing the active program is opt-in, confirms a new target and stops outside rollout mode', () => {
+  const f = projectFields(legacy)
+  assert.equal(f.sync_exe, false)
+  assert.equal(shouldConfirmExeSync(legacy, legacy), false)
+  const enabled = projectForSave({ ...f, sync_exe: true }, legacy)
+  assert.equal(enabled.update.sync_exe, true)
+  assert.equal(shouldConfirmExeSync(enabled), true)
+  assert.equal(shouldConfirmExeSync(enabled, legacy), true)
+  assert.equal(shouldConfirmExeSync({ ...enabled, exe: '/opt/other/app' }, enabled), true)
+  assert.equal(shouldConfirmExeSync({ ...enabled, name: 'Renamed' }, enabled), false)
+  const saved = projectFields(enabled)
+  assert.equal(saved.sync_exe, true)
+  assert.deepEqual(projectForSave(saved, enabled), enabled)
+  for (const changes of [{ sync_exe: false }, { up: false }, { mode: 'watch' }]) {
+    const off = projectForSave({ ...saved, ...changes }, enabled)
+    assert.equal(off.update.sync_exe, false)
+    assert.equal(shouldConfirmExeSync(off, enabled), false)
+    assert.equal(projectFields(off).sync_exe, false)
+  }
+})
 
 test('editing one project setting preserves legacy launch values and inactive settings', () => {
   const f = projectFields(legacy)
@@ -97,4 +118,40 @@ test('rejects partial numbers and preserves blank defaults for optional settings
   assert.equal(p.health.interval, 0)
   assert.equal(p.stop.timeout, 0)
   assert.throws(() => readProject({ ...f, env: 'A=ok\ninvalid-content' }), { message: '环境变量第 2 行应写成 名称=值。' })
+})
+
+test('save errors identify the input, including nested or paired fields', () => {
+  const f = { ...projectFields(), ...preset('rollout'), name: 'Site', exe: '/app/site', port: '8080', portMethod: 'arg' }
+  for (const [changes, field] of [
+    [{ name: ' ' }, 'f-name'], [{ exe: ' ' }, 'f-exe'], [{ port: '' }, 'f-port'], [{ port: '1b' }, 'f-port'],
+    [{ portMethod: '' }, 'port-arg'], [{ portMethod: 'custom' }, 'f-args'], [{ env: 'PORT=8080' }, 'f-env'],
+    [{ args: '--port=80' }, 'f-args'], [{ env: 'A=1\n A=2' }, 'f-env'], [{ env: 'bad' }, 'f-env'],
+    [{ hpath: 'ready' }, 'f-hp'], [{ hstatus: '99' }, 'f-hs'], [{ htimeout: '61' }, 'f-htimeout'],
+    [{ stop_method: 'file', stop_file: ' ' }, 'f-sf'], [{ stop_timeout: '0' }, 'f-st'],
+    [{ keep: '51' }, 'f-kp'], [{ start_timeout: '' }, 'f-sto'], [{ drain_timeout: '' }, 'f-drain'],
+    [{ slot1: '8080' }, 'f-s1'], [{ slot1: '8082' }, 'f-s1'], [{ slot2: '8081' }, 'f-s2'],
+  ]) {
+    assert.throws(() => projectForSave({ ...f, ...changes }), e => errorField(e) === field, JSON.stringify(changes))
+  }
+  const p = projectForSave(f)
+  assert.deepEqual(p.args, ['--port={{port}}'])
+  assert.equal(errorField(new Error('端口 8082 已被项目“其他”使用'), p), 'f-s2')
+  assert.equal(errorField(new Error('端口 8080 已被项目“其他”使用'), p), 'f-port')
+  assert.equal(errorField(new Error('找不到可执行文件：/app/site'), p), 'f-exe')
+  assert.equal(errorField(new Error('同步主程序时不能与项目“其他”共用原程序路径'), p), 'f-exe')
+  assert.equal(errorField(new Error('启动前等待的地址应为 主机:端口'), p), 'f-wait')
+  assert.equal(errorField(new Error('网络错误'), p), '')
+})
+
+test('save respects inactive fields, health address overrides and existing launch values', () => {
+  const watch = { ...projectFields(), ...preset('watch'), name: 'db', env: 'invalid', stop_method: 'file', up: true }
+  assert.throws(() => projectForSave(watch), e => errorField(e) === 'f-port')
+  const p = projectForSave({ ...watch, haddr: '127.0.0.1:8888', htype: 'tcp' })
+  assert.equal(p.update.enabled, false)
+  assert.equal(p.port, 0)
+  assert.equal(p.env, null)
+  assert.deepEqual(projectForSave(projectFields(legacy), legacy), legacy)
+  const plain = { ...projectFields(), name: 'demo', exe: '/app/demo', env: 'A=abc=xyz\n__proto__=value' }
+  assert.equal(projectForSave(plain).env.A, 'abc=xyz')
+  assert.equal(projectForSave(plain).env.__proto__, 'value')
 })

@@ -1,36 +1,60 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import { get, post, type Settings } from '../api'
-import { act, confirm, say, snap } from '../state'
+import { act, confirm, guardLeave, offline, say, snap } from '../state'
+import CopyButton from '../parts/CopyButton.vue'
 
 const s = ref<Settings | null>(null)
-get<Settings>('settings').then(v => (s.value = v)).catch(() => {})
+const loadError = ref('')
+async function load() {
+  loadError.value = ''
+  try {
+    s.value = await get<Settings>('settings')
+  } catch (e) {
+    loadError.value = (e as Error).message
+  }
+}
+load()
 const old = ref('')
 const next = ref('')
 const again = ref('')
 const error = ref('')
+const changing = ref(false)
+const restarting = ref(false)
+const repeat = ref<HTMLInputElement>()
+onBeforeUnmount(guardLeave(() => !!(next.value || again.value), '新密码尚未提交，离开后需要重新填写。'))
 
 const exposed = computed(() => s.value && !/^(127\.|localhost|\[::1\])/.test(s.value.listen))
 const ver = (v?: string) => (v && /^\d/.test(v) ? 'v' + v : v || '')
 
 async function change() {
+  if (changing.value) return
   error.value = ''
   if (next.value !== again.value) {
     error.value = '两次输入的新密码不一致'
+    repeat.value?.focus()
     return
   }
+  changing.value = true
   try {
     await post('password', { password: old.value, new: next.value })
     old.value = next.value = again.value = ''
     say('密码已修改，其他浏览器需要重新登录')
   } catch (e) {
     error.value = (e as Error).message // shown beside the form, like the check above
+  } finally {
+    changing.value = false
   }
 }
 
 async function restartGate() {
+  if (restarting.value || !snap.value?.gate) return
+  const pid = snap.value.gate.pid
   if (!(await confirm('重启流量入口？', '所有启用平滑更新的项目，入口端口会中断约 1 秒，已连接的 WebSocket 会断开；被管理的业务程序本身不会重启。一般只在升级面板后需要。', '重启'))) return
-  await act(() => post('gate/restart'), '流量入口已重启')
+  if (offline.value || snap.value?.gate?.pid !== pid) return say('流量入口状态已变化，请重新确认。', true)
+  restarting.value = true
+  try { await act(() => post('gate/restart'), '流量入口已重启') }
+  finally { restarting.value = false }
 }
 </script>
 
@@ -55,19 +79,24 @@ async function restartGate() {
       <div class="field"><span>允许的来源</span><span class="mono">{{ s.allow_ips?.length ? s.allow_ips.join(', ') : '不限制' }}</span></div>
       <div class="field"><span>登录有效期</span><span>{{ s.session_hours }} 小时</span></div>
       <div class="field"><span>控制台日志</span><span>单个 {{ s.log_size_mb }} MB，保留 {{ s.log_keep }} 份</span></div>
-      <div class="field"><span>面板数据目录</span><span class="mono">{{ s.dir }}</span></div>
+      <div class="field"><span>面板数据目录</span><span class="mono">{{ s.dir }} <CopyButton v-if="s.dir" :text="s.dir" label="复制面板数据目录" /></span></div>
     </section>
   </template>
+  <div v-else-if="loadError" class="note bad head" role="alert">
+    <span>面板配置加载失败，{{ loadError }}</span>
+    <button type="button" class="sm push" @click="load">重试</button>
+  </div>
+  <p v-else class="s" role="status">正在读取面板配置…</p>
 
   <div class="two" style="margin-top:18px">
     <section class="card pad">
       <p class="eyebrow">修改密码<em>Password</em></p>
-      <form style="display:grid;gap:10px;margin-top:16px" @submit.prevent="change">
+      <form style="display:grid;gap:10px;margin-top:16px" :inert="changing" :aria-busy="changing" @submit.prevent="change" @input="error = ''">
         <input v-model="old" type="password" autocomplete="current-password" placeholder="当前密码" aria-label="当前密码" required>
         <input v-model="next" type="password" autocomplete="new-password" placeholder="新密码（至少 6 个字符）" aria-label="新密码" required>
-        <input v-model="again" type="password" autocomplete="new-password" placeholder="再输入一次新密码" aria-label="再输入一次新密码" required>
-        <p v-if="error" class="note bad" style="margin:0">{{ error }}</p>
-        <button class="main" style="justify-self:start">修改密码</button>
+        <input ref="repeat" v-model="again" type="password" autocomplete="new-password" placeholder="再输入一次新密码" aria-label="再输入一次新密码" required>
+        <p v-if="error" class="note bad" style="margin:0" role="alert">{{ error }}</p>
+        <button class="main" :disabled="changing" style="justify-self:start">{{ changing ? '提交中…' : '修改密码' }}</button>
       </form>
       <p class="s" style="margin-top:14px">忘记密码时，在服务器上运行 <span class="mono">LPanel passwd</span> 重新设置。</p>
     </section>
@@ -89,7 +118,7 @@ async function restartGate() {
             <span class="s num">进行中 {{ r.inflight }} · 长连接 {{ r.upgraded }}</span>
           </li>
         </ul>
-        <button style="margin-top:14px" @click="restartGate">重启流量入口</button>
+        <button style="margin-top:14px" :disabled="restarting || offline" @click="restartGate">{{ restarting ? '正在重启…' : '重启流量入口' }}</button>
       </template>
       <p v-else class="s" style="margin-top:12px">启用了平滑更新的项目启动时，面板会自动启动它。</p>
     </section>

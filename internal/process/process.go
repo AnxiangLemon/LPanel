@@ -6,9 +6,11 @@ package process
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"time"
 )
@@ -20,6 +22,7 @@ type Identity struct {
 	Start int64  `json:"start"`          // platform units, only compared for equality
 	Boot  string `json:"boot,omitempty"` // Linux boot id, because Start counts from boot
 	Exe   string `json:"exe"`
+	RunID string `json:"run_id,omitempty"` // Linux: inherited by children of this launch
 }
 
 var (
@@ -97,6 +100,107 @@ func Listening(port int) (bool, []PortUser) {
 		users = append(users, PortUser{pid, exeOf(pid)})
 	}
 	return found, users
+}
+
+// ListenerChild follows a launcher that exited while its child still serves
+// the project's port. The port identifies a candidate, never its ownership.
+func (p *Proc) ListenerChild(port int) *Proc {
+	if port <= 0 || !p.Exited() {
+		return nil
+	}
+	pid, err := uniqueListener(port)
+	if err != nil || pid == p.PID || pid == os.Getpid() {
+		return nil
+	}
+	child := p.openChild(pid)
+	// The listener may have changed between enumeration and opening.
+	if child == nil || checkListener(port, pid) != nil || child.Exited() {
+		return nil
+	}
+	return child
+}
+
+func listeners(port int) ([]int, bool) { return findListeners(port, false) }
+
+func ancestorSet(pid, parent int, next func(int) int) (map[int]bool, error) {
+	if pid <= 0 || parent <= 0 {
+		return nil, errors.New("无法确认占用进程的父进程")
+	}
+	out := map[int]bool{}
+	for parent > 0 {
+		if parent == pid || out[parent] || len(out) >= 64 {
+			return nil, errors.New("占用进程的父进程链异常")
+		}
+		out[parent] = true
+		parent = next(parent)
+	}
+	return out, nil
+}
+
+func uniqueListener(port int) (int, error) {
+	if port < 1 || port > 65535 {
+		return 0, errors.New("端口号无效")
+	}
+	pids, found := findListeners(port, true)
+	switch {
+	case !found:
+		return 0, fmt.Errorf("端口 %d 已没有监听者：%w", port, ErrGone)
+	case len(pids) > 1:
+		return 0, fmt.Errorf("有多个进程监听端口 %d，无法确认唯一的占用进程", port)
+	case len(pids) == 0 || pids[0] <= 0:
+		return 0, fmt.Errorf("无法确认端口 %d 的占用进程，请检查系统权限", port)
+	}
+	return pids[0], nil
+}
+
+var errListenerChanged = errors.New("占用端口的进程已变化，请重新确认")
+
+func checkListener(port, pid int) error {
+	active, err := uniqueListener(port)
+	if err != nil {
+		return err
+	}
+	if active != pid {
+		return errListenerChanged
+	}
+	return nil
+}
+
+// InspectListener returns the unique listener's identity for confirmation.
+// On error the partial identity may be displayed but cannot authorize a kill.
+func InspectListener(port int) (Identity, error) {
+	return inspectListener(port, nil)
+}
+
+// TerminateListener ends only the confirmed listener, never its children.
+// The OS-specific code holds a process handle across revalidation and exit.
+func TerminateListener(port int, expected Identity) error {
+	_, err := inspectListener(port, &expected)
+	return err
+}
+
+func inspectListener(port int, expected *Identity) (Identity, error) {
+	pid, err := uniqueListener(port)
+	if err != nil {
+		return Identity{}, err
+	}
+	if expected != nil && pid != expected.PID {
+		return Identity{}, errListenerChanged
+	}
+	if pid == os.Getpid() || pid == 1 {
+		return Identity{PID: pid, Exe: exeOf(pid)}, errors.New("不能结束面板自身或系统关键进程")
+	}
+	return handleListener(port, pid, expected)
+}
+
+func confirmListener(port int, id Identity, expected *Identity) error {
+	if id.Start <= 0 || !filepath.IsAbs(id.Exe) {
+		return errors.New("无法确认占用进程的启动时间或完整路径，请检查系统权限")
+	}
+	if expected != nil && (id.PID != expected.PID || id.Start != expected.Start || id.Boot != expected.Boot || id.Exe != expected.Exe) {
+		return errListenerChanged
+	}
+	return checkListener(port, id.PID)
 }
 
 // Owns reports whether root or one of its children is listening on port.

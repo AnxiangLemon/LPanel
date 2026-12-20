@@ -6,10 +6,9 @@ const model = defineModel<string>({ required: true })
 function key(e: KeyboardEvent) {
   const n = props.options.length
   const i = props.options.findIndex(o => o.value === model.value)
-  const d = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: n - 1, ArrowUp: n - 1 }[e.key]
-  if (!d) return
+  const next = { ArrowRight: (i + 1) % n, ArrowDown: (i + 1) % n, ArrowLeft: (i + n - 1) % n, ArrowUp: (i + n - 1) % n, Home: 0, End: n - 1 }[e.key]
+  if (next === undefined || !n) return
   e.preventDefault()
-  const next = (i + d) % n
   model.value = props.options[next].value
   ;((e.currentTarget as HTMLElement).children[next] as HTMLElement)?.focus()
 }

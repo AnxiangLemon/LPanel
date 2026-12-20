@@ -1,14 +1,12 @@
 package manager
 
 import (
-	"archive/zip"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -82,16 +80,16 @@ func (u *unit) releasesChanged() {
 	u.m.Changed()
 }
 
-// The first import can reach the gate without going through deploy. Remember
-// that it served traffic even after it has fallen out of the previous slot.
-func (u *unit) recordFirstDeployment(id string, started time.Time) {
-	r, err := u.release(id)
-	if err != nil || !r.Deployed.IsZero() {
+// A first import or an explicit selection while stopped reaches the gate
+// without switchOver. Count it for retention only after it serves traffic.
+func (u *unit) recordDeployment(inst *instance, started time.Time) {
+	r, err := u.release(inst.Release)
+	if err != nil || !r.Deployed.IsZero() && (!inst.Selected || !started.After(r.Deployed)) {
 		return
 	}
 	r.Deployed = started
 	if err := u.saveRelease(r); err != nil {
-		u.m.log.Printf("%s：记录版本 %s 的首次部署时间失败：%v", u.id, id, err)
+		u.m.log.Printf("%s：记录版本 %s 的部署时间失败：%v", u.id, inst.Release, err)
 	}
 }
 
@@ -140,7 +138,7 @@ func (m *Manager) dropUnfinishedUploads() {
 	}
 }
 
-// importFile stores a program, or a zip holding one, as a new version.
+// importFile stores a program, or an archive holding one, as a new version.
 func (u *unit) importFile(cfg config.Project, in io.Reader, name, label string) (Release, error) {
 	root := u.releaseRoot()
 	if err := os.MkdirAll(root, 0o755); err != nil {
@@ -152,19 +150,22 @@ func (u *unit) importFile(cfg config.Project, in io.Reader, name, label string) 
 	}
 	defer os.RemoveAll(tmp)
 	exe := filepath.Base(cfg.Exe)
-	zipped := strings.EqualFold(filepath.Ext(name), ".zip")
+	ext := archiveExt(name)
 	dir := filepath.Join(tmp, "files")
 	raw := filepath.Join(dir, exe)
-	if zipped {
-		raw = filepath.Join(tmp, "upload.zip")
+	if ext != "" {
+		raw = filepath.Join(tmp, "upload"+ext)
 	}
-	os.Mkdir(dir, 0o755)
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		return Release{}, err
+	}
 	sum, size, err := receive(raw, in)
 	if err != nil {
 		return Release{}, err
 	}
 	for _, r := range u.loadReleases() {
-		if r.SHA256 == sum {
+		// Renaming a single program to .7z must still run the archive checks.
+		if r.SHA256 == sum && archiveExt(r.File) == ext {
 			// Check the stored program we would actually run, including older
 			// versions that predate platform checks. A missing copy can be replaced.
 			r.Platform, err = inspectProgram(u.exeIn(cfg, r.ID))
@@ -178,8 +179,8 @@ func (u *unit) importFile(cfg config.Project, in io.Reader, name, label string) 
 			return r, nil
 		}
 	}
-	if zipped {
-		if err := unzip(raw, dir); err != nil {
+	if ext != "" {
+		if err := unpack(raw, dir, ext); err != nil {
 			return Release{}, err
 		}
 		if dir, err = locate(dir, exe); err != nil {
@@ -240,68 +241,60 @@ func receive(path string, in io.Reader) (sum string, size int64, err error) {
 	return hex.EncodeToString(h.Sum(nil)), size, nil
 }
 
-func unzip(src, dir string) error {
-	z, err := zip.OpenReader(src)
+// locate works only in the freshly unpacked staging directory. Prefer the
+// registered name even if its contents turn out to be invalid.
+func locate(dir, exe string) (string, error) {
+	list, err := os.ReadDir(dir)
 	if err != nil {
-		return errors.New("压缩包无法打开")
+		return "", err
 	}
-	defer z.Close()
-	left := int64(maxUnpacked)
-	for _, f := range z.File {
-		name := strings.ReplaceAll(f.Name, `\`, "/")
-		if !filepath.IsLocal(filepath.FromSlash(path.Clean(name))) {
-			return fmt.Errorf("压缩包中有不允许的路径：%s", f.Name)
+	if len(list) == 1 && list[0].IsDir() {
+		dir = filepath.Join(dir, list[0].Name())
+		list, err = os.ReadDir(dir)
+		if err != nil {
+			return "", err
 		}
-		to := filepath.Join(dir, filepath.FromSlash(name))
-		if strings.HasSuffix(name, "/") {
-			if err := os.MkdirAll(to, 0o755); err != nil {
-				return err
-			}
+	}
+	target := filepath.Join(dir, exe)
+	if st, err := os.Lstat(target); err == nil {
+		if !st.Mode().IsRegular() {
+			return "", fmt.Errorf("压缩包中的 %s 是目录或特殊文件，请将主程序命名为 %s", exe, exe)
+		}
+		return dir, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	var candidate string
+	for _, f := range list {
+		if !f.Type().IsRegular() || !possibleMain(dir, f.Name(), exe) {
 			continue
 		}
-		if !f.Mode().IsRegular() {
-			return fmt.Errorf("压缩包中有不支持的文件类型：%s", f.Name)
+		if candidate != "" {
+			return "", fmt.Errorf("压缩包中有多个可能的主程序，请将要启动的程序命名为 %s", exe)
 		}
-		if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
-			return err
-		}
-		n, err := extract(f, to, left)
-		if err != nil {
-			return fmt.Errorf("解压 %s 失败：%w", f.Name, err)
-		}
-		if left -= n; left <= 0 {
-			return errors.New("解压后的文件超过 4 GB")
-		}
+		candidate = filepath.Join(dir, f.Name())
 	}
-	return nil
+	if candidate == "" {
+		return "", fmt.Errorf("压缩包中没有找到 %s，请检查主程序名称和目录", exe)
+	}
+	return dir, rename(candidate, target)
 }
 
-func extract(f *zip.File, to string, limit int64) (int64, error) {
-	in, err := f.Open()
-	if err != nil {
-		return 0, err
+// The selected program always goes through the normal platform check after
+// renaming. Avoid guessing between multiple Windows executables or launchers.
+func possibleMain(dir, name, exe string) bool {
+	if runtime.GOOS == "windows" {
+		ext := strings.ToLower(filepath.Ext(exe))
+		return (ext == ".exe" || ext == ".bat" || ext == ".cmd") && strings.EqualFold(filepath.Ext(name), ext)
 	}
-	defer in.Close()
-	out, err := os.OpenFile(to, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644|f.Mode().Perm()&0o111)
-	if err != nil {
-		return 0, err
+	// A ZIP created on Windows often loses executable bits. Check Linux
+	// headers instead, excluding libraries that look like position-independent binaries.
+	lower := strings.ToLower(name)
+	if strings.HasSuffix(lower, ".dll") || strings.HasSuffix(lower, ".so") || strings.Contains(lower, ".so.") {
+		return false
 	}
-	n, err := io.Copy(out, io.LimitReader(in, limit))
-	return n, errors.Join(err, out.Close())
-}
-
-// locate accepts the program at the top level or inside one top folder.
-func locate(dir, exe string) (string, error) {
-	if _, err := os.Stat(filepath.Join(dir, exe)); err == nil {
-		return dir, nil
-	}
-	if list, _ := os.ReadDir(dir); len(list) == 1 && list[0].IsDir() {
-		sub := filepath.Join(dir, list[0].Name())
-		if _, err := os.Stat(filepath.Join(sub, exe)); err == nil {
-			return sub, nil
-		}
-	}
-	return "", fmt.Errorf("压缩包中没有找到 %s", exe)
+	_, err := inspectProgram(filepath.Join(dir, name))
+	return err == nil
 }
 
 // protected lists versions that must never be cleaned up. Callers hold mu.

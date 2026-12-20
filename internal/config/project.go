@@ -66,6 +66,7 @@ type ProjectLogs struct {
 
 type Update struct {
 	Enabled      bool     `toml:"enabled,omitempty" json:"enabled"`
+	SyncExe      bool     `toml:"sync_exe,omitempty" json:"sync_exe,omitempty"` // mirror the serving program to the original path
 	Slots        []int    `toml:"slots,omitempty" json:"slots"`
 	Public       bool     `toml:"public,omitempty" json:"public"`
 	Block        []string `toml:"block,omitempty" json:"block"`
@@ -152,6 +153,8 @@ func (p *Project) Normalize() {
 		p.Update.Keep = or(p.Update.Keep, 3)
 		p.Update.StartTimeout = or(p.Update.StartTimeout, 60)
 		p.Update.DrainTimeout = or(p.Update.DrainTimeout, 30)
+	} else {
+		p.Update.SyncExe = false
 	}
 }
 

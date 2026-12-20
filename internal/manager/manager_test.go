@@ -465,7 +465,7 @@ func TestProjectIDDuringConfigure(t *testing.T) {
 		p := b.p
 		for range 100 {
 			p.Update.DrainTimeout++
-			if err := u.configure(p); err != nil {
+			if err := u.configure(p, func() error { return nil }); err != nil {
 				t.Error(err)
 				return
 			}

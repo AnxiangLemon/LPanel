@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ApiError, call, get, post, q, upload, type Release, type View } from '../api'
+import { ApiError, call, get, post, q, upload, type Project, type Release, type View } from '../api'
 import { bytes, platformName, time } from '../fmt'
-import { act, confirm, offline, say, session } from '../state'
+import { canSyncCurrent } from '../projectControls'
+import { act, confirm, guardLeave, offline, say, session } from '../state'
 import * as A from '../actions'
 
 const props = defineProps<{ v: View }>()
@@ -12,7 +13,9 @@ const listError = ref('')
 const file = ref<File | null>(null)
 const label = ref('')
 const progress = ref(-1)
+const uploading = computed(() => progress.value >= 0)
 const uploadError = ref('')
+const lastUpload = ref<Release>()
 const over = ref(false)
 const flow = ref<HTMLElement>()
 const picker = ref<HTMLInputElement>()
@@ -43,6 +46,12 @@ const updating = computed(() => props.v.update?.status === 'running')
 const draining = computed(() => props.v.slots?.find(s => s.state === 'drain'))
 const nodeText = (s: { state: string }) =>
   ({ live: '接收全部新请求', boot: '启动中，还没有接收请求', drain: '处理剩余请求，之后退出', idle: '已启动，还没有接入流量', free: '空闲，下次更新时使用' })[s.state] || ''
+const syncText = {
+  pending: '尚未同步，切换或回退成功后会自动同步',
+  syncing: '正在同步主程序…',
+  synced: '上次同步成功',
+  failed: '主程序同步失败',
+}
 
 function stepClass(i: number) {
   const u = props.v.update!
@@ -52,62 +61,163 @@ function stepClass(i: number) {
 }
 
 let sending: AbortController | null = null
+let closed = false
+onBeforeUnmount(guardLeave(
+  () => !!file.value || !!label.value.trim() || uploading.value,
+  '离开后会清除已选文件和版本说明。如果文件仍在上传，传输会中断。',
+))
+onBeforeUnmount(() => {
+  closed = true
+  sending?.abort()
+})
+
 async function send() {
-  if (!file.value) return
+  if (!file.value || sending || offline.value || !session.value?.can_change) return
   uploadError.value = ''
   progress.value = 0
   sending = new AbortController()
   try {
     const r = await upload(base.value + 'releases' + q({ name: file.value.name, label: label.value.trim() }), file.value, p => (progress.value = p), sending.signal)
+    if (closed) return
     say(r.reused ? `文件和已有版本“${r.label}”完全相同，没有重复保存` : `已上传 ${r.label}`)
+    lastUpload.value = r
     file.value = null
     label.value = ''
-    if (picker.value) picker.value.value = ''
-    await load()
+    load()
   } catch (e) {
-    if (e instanceof ApiError && e.status === -1) say(e.message)
+    if (closed) return
+    if (e instanceof ApiError && e.status === -1) say('已取消上传，文件和版本说明已保留')
     else uploadError.value = (e as Error).message
   } finally {
     progress.value = -1
     sending = null
   }
 }
-onBeforeUnmount(() => sending?.abort())
 
-function pick(e: Event) {
+function selectFile(files: FileList, folder = false) {
+  if (uploading.value) return
+  // Do not leave a previous file ready to upload after an invalid drop.
+  file.value = null
+  lastUpload.value = undefined
   uploadError.value = ''
-  file.value = (e.target as HTMLInputElement).files?.[0] || null
+  if (files.length !== 1) uploadError.value = '一次只能上传一个文件。多个文件请先打包为 ZIP 或 7z。'
+  else if (folder) uploadError.value = '请先把文件夹打包为 ZIP 或 7z。'
+  else if (!files[0].size) uploadError.value = '文件是空的，请重新选择。'
+  else if (files[0].size > 2 * 1024 ** 3) uploadError.value = '文件超过 2 GB，请重新选择。'
+  else file.value = files[0]
+}
+function pick(e: Event) {
+  const input = e.target as HTMLInputElement
+  if (input.files?.length) selectFile(input.files)
+  input.value = '' // allow selecting the same file again after a failed upload
 }
 function drop(e: DragEvent) {
   over.value = false
-  if (progress.value >= 0) return
+  const data = e.dataTransfer
+  if (!data?.types.includes('Files')) return
+  e.preventDefault()
+  selectFile(data.files, data.items[0]?.webkitGetAsEntry?.()?.isDirectory)
+}
+function clearFile() {
+  file.value = null
   uploadError.value = ''
-  const f = e.dataTransfer?.files?.[0]
-  if (f) file.value = f
+  picker.value?.focus()
 }
 
 // The first imported program may have no deployment timestamp.
 const rollback = (r: Release) => r.state === 'previous' || !!r.deployed
+const pending = ref('')
+const busy = computed(() => !!pending.value || offline.value || A.pending(props.v) || updating.value)
+const canSync = computed(() => !busy.value && canSyncCurrent(props.v, session.value?.can_change))
+const autoRetry = computed(() => props.v.exe_sync?.status === 'failed' && !props.v.exe_sync.manual)
+const canRetrySync = computed(() => !!session.value?.can_change && autoRetry.value &&
+  !!props.v.release && props.v.phase !== 'unknown' && !busy.value)
+const cannotDeploy = computed(() => busy.value || !!props.v.task || !!draining.value || props.v.old_overdue ||
+  props.v.waiting_child || props.v.phase === 'unknown')
+
+function unchanged(r: Release) {
+  const row = releases.value?.find(item => item.id === r.id)
+  return row && row.sha256 === r.sha256 && row.label === r.label && row.state === r.state && row.deployed === r.deployed
+}
+
+async function submit(key: string, valid: boolean, run: () => Promise<unknown>, message: string) {
+  if (closed || busy.value || !valid) {
+    say('项目或版本状态已变化，请重新核对后再操作。', true)
+    return false
+  }
+  pending.value = key
+  try {
+    return await act(run, message)
+  } finally {
+    pending.value = ''
+  }
+}
 
 async function deploy(r: Release) {
   const back = rollback(r)
-  const running = !!props.v.pid
-  const text = running
+  const { pid, started, release } = props.v
+  const sync = !!props.v.exe_sync
+  const text = pid
     ? '目标版本通过检查后才开始接收新请求。切换后如果复核失败，面板会尝试切回原版本。\n耗时过长的请求和 WebSocket 连接可能中断。'
     : '项目没有运行，会直接用这个版本启动。'
-  const extra = back ? '\n回退只更换程序，不会撤销数据库或配置的变更。' : ''
-  if (!(await confirm(`${back ? '回退' : '更新'}到 ${r.label}？`, text + extra, back ? '回退' : '开始更新'))) return
-  await act(() => post(`${base.value}releases/${r.id}/deploy`))
+  const extra = back ? '\n回退会启动旧版本，不会撤销数据库或共享配置的变更。' : ''
+  const copy = sync ? '\n成功后会把主程序同步到原路径，保留原配置和依赖文件。' : ''
+  if (!(await confirm(`${back ? '回退' : '更新'}到 ${r.label}？`, text + extra + copy, back ? '回退' : '开始更新'))) return
+  const valid = !cannotDeploy.value && pid === props.v.pid && started === props.v.started &&
+    release === props.v.release && release !== r.id && sync === !!props.v.exe_sync && !!unchanged(r)
+  await submit('deploy-' + r.id, valid, () => post(`${base.value}releases/${r.id}/deploy`), `已请求${back ? '回退' : '切换'}到 ${r.label}`)
+}
+
+async function retrySync() {
+  const { release, label } = props.v
+  if (!release || !canRetrySync.value) return
+  const text = `将用版本“${label || release}”覆盖原路径的主程序。原配置和依赖文件保持不变。`
+  if (!(await confirm('重试同步主程序？', text, '重试同步', true))) return
+  const valid = canRetrySync.value && release === props.v.release
+  await submit('sync-exe', valid, () => post(`${base.value}releases/${encodeURIComponent(release)}/sync-exe`), '已请求重新同步主程序')
+}
+
+async function syncCurrent() {
+  const selected = props.v
+  const { id, release, label, pid, started } = selected
+  if (!release || !canSync.value) return
+  const valid = () => canSyncCurrent(props.v, session.value?.can_change, selected)
+  let project: Project
+  pending.value = 'sync-target'
+  try {
+    project = await get<Project>(`projects/${encodeURIComponent(id)}`)
+  } catch (e) {
+    if (!closed) say((e as Error).message, true)
+    return
+  } finally {
+    pending.value = ''
+  }
+  if (closed) return
+  if (busy.value || !valid() || project.id !== id || !project.update.enabled || !project.update.sync_exe || !project.exe) {
+    say('项目或版本状态已变化，请重新核对后再操作。', true)
+    return
+  }
+  const exe = project.exe
+  const text = `将用当前运行的版本“${label || release}”覆盖以下路径的主程序，文件不存在时会创建。\n${exe}\n\n只复制主程序，保留配置和依赖文件。网站不会重启或切换版本。`
+  const title = selected.exe_sync?.status === 'failed' ? '重试同步当前版本？' : '立即同步当前版本？'
+  if (!(await confirm(title, text, '确认覆盖', true))) return
+  await submit('sync-current', valid(), () => post(`${base.value}releases/${encodeURIComponent(release)}/sync-current`, { exe, pid, started }), '已请求同步当前版本')
 }
 
 async function remove(r: Release) {
   if (!(await confirm(`删除版本 ${r.label}？`, '只删除 LPanel 保存的这个历史版本副本，不影响正在运行的程序。删除后不能再切换到它。', '删除', true))) return
-  if (await act(() => call('DELETE', `${base.value}releases/${r.id}`), '已删除')) load()
+  const valid = !!session.value?.can_change && !r.state && r.id !== props.v.release && !!unchanged(r)
+  if (await submit('delete-' + r.id, valid, () => call('DELETE', `${base.value}releases/${r.id}`), '已删除')) {
+    releases.value = releases.value?.filter(item => item.id !== r.id) ?? null
+    load()
+  }
 }
 
 async function forget() {
+  const saved = props.v.saved
   if (!(await confirm('清除数据标识？', `当前标识：${props.v.saved}\n只有在你有意更换了数据源（例如换了 Redis 实例）时才需要清除。清除后，下一次启动的版本会成为新的标识。`, '清除', true))) return
-  await act(() => post(base.value + 'forget'), '已清除')
+  const valid = !!session.value?.can_change && !!saved && saved === props.v.saved
+  await submit('forget', valid, () => post(base.value + 'forget'), '已清除')
 }
 
 const stateName: Record<string, [string, string]> = { current: ['当前', 'green'], previous: ['上一版', 'blue'], busy: ['使用中', 'amber'] }
@@ -148,7 +258,7 @@ watch(() => props.v.slots?.map(s => s.state).join(), () => nextTick(draw))
 <template>
   <div v-if="v.old_overdue" class="note bad head">
     <span>版本“{{ draining?.label || draining?.port }}”没有按时退出{{ v.old_inflight ? `（还有 ${v.old_inflight} 个请求）` : '' }}。可以继续等待，强制结束可能中断请求。</span>
-    <button class="danger push" @click="A.kill(v, true)">强制结束待退出版本</button>
+    <button class="danger push" :disabled="offline || A.pending(v) || !draining?.pid || v.phase === 'unknown'" @click="A.kill(v, true)">强制结束待退出版本</button>
   </div>
   <div v-else-if="draining" class="note off" role="status">正在等待版本“{{ draining.label || draining.port }}”退出{{ v.old_inflight ? `，还有 ${v.old_inflight} 个 HTTP 请求正在处理` : '' }}。退出后可再次更新。</div>
   <div v-if="v.health_type !== 'http'" class="note warn">当前只检查端口能否连接，即使网站返回错误也可能通过。可在项目设置中改用网页检查。</div>
@@ -180,7 +290,7 @@ watch(() => props.v.slots?.map(s => s.state).join(), () => nextTick(draw))
             <p class="eyebrow">最近一次更新<em>Rollout</em></p>
             <h2 style="margin-top:4px">{{ v.update.status === 'running' ? `正在更新到 ${v.update.label}` : v.update.status === 'done' ? `已切换到 ${v.update.label}` : `更新到 ${v.update.label} 失败` }}</h2>
           </div>
-          <button v-if="v.task?.cancel" class="push" @click="A.cancel(v)">取消</button>
+          <button v-if="v.update.status === 'running' && v.task?.cancel" class="push" :disabled="offline || A.pending(v)" @click="A.cancel(v)">取消</button>
         </div>
         <ol class="steps">
           <li v-for="(t, i) in v.update.steps" :key="i" :class="stepClass(i)">{{ t }}</li>
@@ -191,23 +301,26 @@ watch(() => props.v.slots?.map(s => s.state).join(), () => nextTick(draw))
         <p class="eyebrow">更新方式<em>Rollout</em></p>
         <p class="s" style="margin-top:10px">新版连续 3 次通过检查后才接收新请求。如果切换后的复核失败，面板会尝试切回原版本。</p>
       </template>
-      <div v-if="session?.can_change" class="drop" :class="{ over }" style="margin-top:18px" @dragover.prevent="over = true" @dragleave="over = false" @drop.prevent="drop">
+      <form v-if="session?.can_change" class="drop" :inert="A.pending(v)" :class="{ over: over && !uploading }" @submit.prevent="send"
+        @dragover.prevent="over = !!$event.dataTransfer?.types.includes('Files')" @dragleave.self="over = false" @drop="drop">
         <h3>上传新版本<em>Upload</em></h3>
         <p v-if="session.platform" class="s">服务器平台 <b>{{ platformName(session.platform) }}</b>。上传时会检查程序的系统和处理器架构。</p>
         <div class="file">
-          <input id="up-file" ref="picker" type="file" :disabled="progress >= 0" @change="pick">
-          <label for="up-file">选择文件</label>
-          <span class="name" :class="{ s: !file }">{{ file ? `${file.name}（${bytes(file.size)}）` : '或把文件拖到这里' }}</span>
+          <input id="up-file" ref="picker" type="file" :disabled="uploading" aria-describedby="up-name up-hint" @change="pick">
+          <label for="up-file">{{ file ? '更换文件' : '选择文件' }}</label>
+          <span id="up-name" class="name" :class="{ s: !file }" role="status">{{ file ? `${file.name}（${bytes(file.size)}）` : '或把文件拖到这里' }}</span>
+          <button v-if="file && !uploading" type="button" class="sm" @click="clearFile">清空选择</button>
         </div>
-        <small>支持单个程序文件或包含它的 .zip。上传后在版本列表里点切换，正在运行的服务才会更新。</small>
+        <small id="up-hint">支持单个程序文件、ZIP 或 7z，最大 2 GB。压缩包请勿加密或分卷。上传后请在版本列表里切换。<br>
+          单文件自动改为登记名。压缩包根目录或唯一顶层文件夹内优先使用同名程序，只有一个可识别的主程序时也可自动改名。</small>
         <p v-if="uploadError" class="note bad" role="alert">{{ uploadError }}</p>
-        <input v-model="label" placeholder="版本说明，例如 v1.0.17（可不填）" aria-label="版本说明">
-        <div v-if="progress >= 0" class="progress"><i :style="{ width: progress * 100 + '%' }"></i></div>
+        <input v-model="label" :disabled="uploading" placeholder="版本说明，例如 v1.0.17（可不填）" aria-label="版本说明">
+        <div v-if="uploading" class="progress" role="progressbar" aria-label="上传进度" :aria-valuenow="Math.round(progress * 100)"><i :style="{ width: progress * 100 + '%' }"></i></div>
         <div class="btns">
-          <button class="main" :disabled="!file || progress >= 0" @click="send">{{ progress >= 0 ? (progress < 1 ? `上传中 ${Math.round(progress * 100)}%` : '正在校验…') : '上传' }}</button>
-          <button v-if="progress >= 0 && progress < 1" @click="sending?.abort()">取消上传</button>
+          <button type="submit" class="main" :disabled="!file || uploading || offline">{{ uploading ? (progress < 1 ? `上传中 ${Math.round(progress * 100)}%` : '正在校验…') : uploadError && file ? '重新上传' : '上传' }}</button>
+          <button v-if="uploading && progress < 1" type="button" @click="sending?.abort()">取消上传</button>
         </div>
-      </div>
+      </form>
       <p v-else class="note off" style="margin:18px 0 0">上传新版本需要在服务器本机操作，或在 config.toml 中开启 allow_remote_changes。下面已上传的版本可以远程切换。</p>
     </section>
     <section class="card pad">
@@ -216,10 +329,27 @@ watch(() => props.v.slots?.map(s => s.state).join(), () => nextTick(draw))
         <dt>HTTP 请求</dt><dd>切换和切回时都等待已有请求完成{{ v.drain_timeout ? `，下次更新最多等 ${v.drain_timeout} 秒` : '' }}。超时仍可能中断。</dd>
         <dt>WebSocket</dt><dd>程序退出时连接可能断开，需客户端重连</dd>
         <dt>其他服务</dt><dd>不重启、不改配置（如 Redis）</dd>
+        <template v-if="v.exe_sync">
+          <dt>原程序同步</dt>
+          <dd role="status">
+            <div class="head">
+              <span :class="{ 'st warn': v.exe_sync.status === 'failed' }">{{ syncText[v.exe_sync.status] }}</span>
+              <button v-if="session?.can_change && !autoRetry" class="sm" :disabled="!canSync" @click="syncCurrent">
+                {{ pending === 'sync-target' ? '读取路径…' : pending === 'sync-current' ? '提交中…' : v.exe_sync.status === 'failed' ? '重试同步' : '立即同步当前版本' }}
+              </button>
+            </div>
+            <template v-if="v.exe_sync.status === 'failed'">
+              <div v-if="v.exe_sync.message">{{ v.exe_sync.message }}</div>
+              <small>当前运行不受影响。</small>
+              <button v-if="session?.can_change && autoRetry" class="sm" :disabled="!canRetrySync" @click="retrySync">{{ pending === 'sync-exe' ? '提交中…' : '重试同步' }}</button>
+            </template>
+            <small v-if="session?.can_change && !autoRetry && !v.exe_sync.can_sync && v.exe_sync.status !== 'syncing'">当前版本正常接收请求且没有更新任务时才能立即同步。</small>
+          </dd>
+        </template>
         <dt>数据标识</dt>
         <dd>
           <span v-if="v.saved"><span class="mono">{{ v.saved }}</span>，新版必须一致才会切换
-            <button v-if="session?.can_change" class="link s" style="margin-inline-start:8px" @click="forget">清除</button></span>
+            <button v-if="session?.can_change" class="link s" style="margin-inline-start:8px" :disabled="busy" @click="forget">{{ pending === 'forget' ? '清除中…' : '清除' }}</button></span>
           <span v-else class="s">未记录{{ v.health_type === 'http' ? '' : '（需要 HTTP 检查）' }}</span>
         </dd>
       </dl>
@@ -241,7 +371,11 @@ watch(() => props.v.slots?.map(s => s.state).join(), () => nextTick(draw))
       <tbody>
         <tr v-for="r in releases" :key="r.id">
           <td class="wide">
-            <div class="head" style="gap:8px"><b>{{ r.label }}</b><span v-if="r.state" class="pill cn" :class="stateName[r.state]?.[1]">{{ stateName[r.state]?.[0] || r.state }}</span></div>
+            <div class="head" style="gap:8px">
+              <b>{{ r.label }}</b>
+              <span v-if="r.state" class="pill cn" :class="stateName[r.state]?.[1]">{{ stateName[r.state]?.[0] || r.state }}</span>
+              <span v-if="lastUpload?.id === r.id" class="pill cn gold">{{ lastUpload.reused ? '已复用' : '刚上传' }}</span>
+            </div>
             <div class="sub">{{ r.file }} · {{ r.platform ? platformName(r.platform) : '未记录平台，切换前会检查' }}</div>
           </td>
           <td data-l="上传" class="num">{{ time(r.created) }}</td>
@@ -249,13 +383,25 @@ watch(() => props.v.slots?.map(s => s.state).join(), () => nextTick(draw))
           <td data-l="SHA256" class="mono" :title="r.sha256">{{ r.sha256.slice(0, 12) }}</td>
           <td class="wide">
             <div class="acts">
-              <button v-if="r.id !== v.release" class="sm" :disabled="updating || !!v.task || v.old_overdue" @click="deploy(r)">{{ rollback(r) ? '回退到这个版本' : '切换到这个版本' }}</button>
-              <button v-if="session?.can_change && !r.state" class="sm danger" :disabled="updating" @click="remove(r)">删除</button>
+              <button v-if="r.id !== v.release" class="sm" :disabled="cannotDeploy" @click="deploy(r)">{{ pending === 'deploy-' + r.id ? '提交中…' : rollback(r) ? '回退到这个版本' : '切换到这个版本' }}</button>
+              <button v-if="session?.can_change && !r.state && r.id !== v.release" class="sm danger" :disabled="busy" @click="remove(r)">{{ pending === 'delete-' + r.id ? '删除中…' : '删除' }}</button>
             </div>
           </td>
         </tr>
-        <tr v-if="!releases.length"><td colspan="5" class="s">还没有版本。第一次启动时会自动导入当前程序作为第一个版本。</td></tr>
+        <tr v-if="!releases.length"><td colspan="5" class="wide s">还没有版本。第一次启动时会自动导入当前程序作为第一个版本。</td></tr>
       </tbody>
     </table>
   </section>
 </template>
+
+<style scoped>
+.drop{margin-top:18px;grid-template-columns:minmax(0,1fr)}
+.drop .note{margin:0}
+.file .name{flex:1 1 140px}
+.file input:disabled + label{cursor:default;opacity:.55}
+.head,h2,.steps{overflow-wrap:anywhere}
+@media(max-width:820px){
+  .file label{min-height:44px}
+  .drop{padding:14px}
+}
+</style>

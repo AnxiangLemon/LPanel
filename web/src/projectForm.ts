@@ -1,5 +1,13 @@
 import type { Project } from './api'
 
+class FieldError extends Error {
+  field: string
+  constructor(field: string, message: string) {
+    super(message)
+    this.field = field
+  }
+}
+
 // These are form presets only. Loading a saved project never applies one.
 export function preset(scene: string) {
   const website = scene === 'web' || scene === 'rollout'
@@ -12,10 +20,10 @@ export function suggestedSlots(port: number) {
   return [String(first), String(first + 1)]
 }
 
-export function rolloutSeconds(text: string, title: string) {
+export function rolloutSeconds(text: string, title: string, field = '') {
   const seconds = Number(text)
   if (!/^\d+$/.test(text.trim()) || seconds < 1 || seconds > 3600) {
-    throw new Error(`${title}请填写 1 到 3600 之间的整数，单位为秒。`)
+    throw new FieldError(field, `${title}请填写 1 到 3600 之间的整数，单位为秒。`)
   }
   return seconds
 }
@@ -27,11 +35,13 @@ export function withWebsitePort(method: PortMethod, args: Project['args'], env: 
   if (args?.some(a => a.includes('{{port}}')) || Object.values(env || {}).some(v => v.includes('{{port}}'))) {
     return { args, env }
   }
-  if (method !== 'arg' && method !== 'env') {
-    throw new Error('请在“程序端口”中选择网站支持的设置方式，或在启动参数、环境变量中填写 {{port}}。')
+  const fixedArg = args?.some(a => /^--?port(?:[=\s]|$)/i.test(a))
+  const fixedEnv = Object.keys(env || {}).some(k => k.toUpperCase() === 'PORT')
+  if (fixedArg || fixedEnv) {
+    throw new FieldError(fixedArg ? 'f-args' : 'f-env', '启动设置中已有固定端口。请将原端口号换成 {{port}}，避免给程序指定两个端口。')
   }
-  if (args?.some(a => /^--?port(?:[=\s]|$)/i.test(a)) || Object.keys(env || {}).some(k => k.toUpperCase() === 'PORT')) {
-    throw new Error('启动设置中已有固定端口。请将原端口号换成 {{port}}，避免给程序指定两个端口。')
+  if (method !== 'arg' && method !== 'env') {
+    throw new FieldError(method === 'custom' ? 'f-args' : 'port-arg', '请在“程序端口”中选择网站支持的设置方式，或在启动参数、环境变量中填写 {{port}}。')
   }
   return method === 'arg'
     ? { args: [...(args || []), '--port={{port}}'], env }
@@ -52,9 +62,14 @@ export function projectFields(p?: Project) {
     stop_method: p?.stop.method || 'signal', stop_file: p?.stop.file ?? '', stop_timeout: String(p?.stop.timeout || 30),
     discard: p?.logs.discard ?? false, files: join(p?.logs.files),
     up: u?.enabled ?? false, portMethod: '' as PortMethod, slot1: String(u?.slots?.[0] || ''), slot2: String(u?.slots?.[1] || ''),
+    sync_exe: !!(u?.enabled && u.sync_exe),
     public: u?.public ?? false, block: join(u?.block), keep: String(u?.keep || 3),
     start_timeout: String(u?.start_timeout || 60), drain_timeout: String(u?.drain_timeout || 30),
   }
+}
+
+export function shouldConfirmExeSync(p: Project, saved?: Project): boolean {
+  return p.update.enabled && !!p.update.sync_exe && (!saved?.update.enabled || !saved.update.sync_exe || saved.exe !== p.exe)
 }
 
 // A textarea cannot distinguish an empty argument or embedded newline from
@@ -66,29 +81,33 @@ function lines(text: string, saved?: string[] | null) {
 
 function parseEnv(text: string, saved?: Project['env']) {
   if (saved !== undefined && text === envText(saved)) return saved
-  const env: Record<string, string> = {}
+  const env = new Map<string, string>()
   text.split('\n').forEach((raw, n) => {
     if (!raw.trim()) return
     const i = raw.indexOf('=')
-    if (i < 1 || !raw.slice(0, i).trim()) throw new Error(`环境变量第 ${n + 1} 行应写成 名称=值。`)
-    env[raw.slice(0, i).trim()] = raw.slice(i + 1)
+    const key = raw.slice(0, i).trim()
+    if (i < 1 || !key) throw new FieldError('f-env', `环境变量第 ${n + 1} 行应写成 名称=值。`)
+    if (env.has(key)) throw new FieldError('f-env', `环境变量第 ${n + 1} 行的名称重复，请只保留一项。`)
+    env.set(key, raw.slice(i + 1))
   })
-  return env
+  return Object.fromEntries(env)
 }
 
 // Zero requests the server default, but only a blank field can choose it.
-function integer(text: string, name: string, max?: number) {
+function integer(text: string, field: string, name: string, max?: number) {
   if (!text.trim()) return 0
   const n = Number(text)
   if (!/^\d+$/.test(text.trim()) || !Number.isSafeInteger(n) || n < 1 || (max !== undefined && n > max)) {
-    throw new Error(`“${name}”请填写${max ? ` 1 到 ${max} 之间的整数` : '正整数'}。`)
+    throw new FieldError(field, `“${name}”请填写${max ? ` 1 到 ${max} 之间的整数` : '正整数'}。`)
   }
   return n
 }
 
 export function readProject(f: ReturnType<typeof projectFields>, saved?: Project): Project {
   const watch = f.mode === 'watch'
-  const port = integer(f.port, '端口', 65535)
+  const sync = f.up && !watch && f.sync_exe
+  const syncOption = sync || saved?.update.sync_exe !== undefined ? { sync_exe: sync } : {}
+  const port = integer(f.port, 'f-port', '端口', 65535)
   const slots = suggestedSlots(port)
   const http = f.htype === 'http'
   const h = saved?.health
@@ -96,7 +115,7 @@ export function readProject(f: ReturnType<typeof projectFields>, saved?: Project
   const changeStatus = http && (h?.type !== 'http' || f.hstatus !== String(h.status || 200))
   const changePath = http && (h?.type !== 'http' || f.hpath !== (h.path || '/'))
   if (changeStatus && f.hstatus.trim() && !/^[1-5]\d\d$/.test(f.hstatus.trim())) {
-    throw new Error('网页检查的期望状态码应在 100 到 599 之间，一般填写 200。')
+    throw new FieldError('f-hs', '网页检查的期望状态码应在 100 到 599 之间，一般填写 200。')
   }
   return {
     id: saved?.id ?? '', name: f.name, mode: f.mode, exe: f.exe, workdir: f.workdir,
@@ -107,19 +126,62 @@ export function readProject(f: ReturnType<typeof projectFields>, saved?: Project
       path: changePath ? f.hpath.trim() || '/' : h?.path ?? '',
       status: changeStatus ? Number(f.hstatus) : h?.status ?? 0,
       body: http ? f.hbody : h?.body ?? '',
-      interval: f.htype ? integer(f.hinterval, '健康检查间隔') : h?.interval ?? 0,
-      timeout: f.htype ? integer(f.htimeout, '健康检查超时', 60) : h?.timeout ?? 0,
+      interval: f.htype ? integer(f.hinterval, 'f-hi', '健康检查间隔') : h?.interval ?? 0,
+      timeout: f.htype ? integer(f.htimeout, 'f-htimeout', '健康检查超时', 60) : h?.timeout ?? 0,
     },
     stop: watch ? { method: '', file: '', timeout: 0 }
-      : { method: f.stop_method, file: f.stop_file, timeout: integer(f.stop_timeout, '等待退出时间', 3600) },
+      : { method: f.stop_method, file: f.stop_file, timeout: integer(f.stop_timeout, 'f-st', '等待退出时间', 3600) },
     logs: { discard: f.discard, files: lines(f.files, saved?.logs.files) },
     update: f.up && !watch ? {
-      enabled: true, public: f.public, block: lines(f.block, saved?.update.block),
-      slots: [integer(f.slot1.trim() || slots[0], '内部端口 1', 65535), integer(f.slot2.trim() || slots[1], '内部端口 2', 65535)],
-      keep: integer(f.keep, '保留版本数', 50),
-      start_timeout: rolloutSeconds(f.start_timeout, '新版启动时限'),
-      drain_timeout: rolloutSeconds(f.drain_timeout, '等待请求完成的时间'),
-    } : saved ? { ...saved.update, enabled: false }
+      enabled: true, ...syncOption, public: f.public, block: lines(f.block, saved?.update.block),
+      slots: [integer(f.slot1.trim() || slots[0], 'f-s1', '内部端口 1', 65535), integer(f.slot2.trim() || slots[1], 'f-s2', '内部端口 2', 65535)],
+      keep: integer(f.keep, 'f-kp', '保留版本数', 50),
+      start_timeout: rolloutSeconds(f.start_timeout, '新版启动时限', 'f-sto'),
+      drain_timeout: rolloutSeconds(f.drain_timeout, '等待请求完成的时间', 'f-drain'),
+    } : saved ? { ...saved.update, enabled: false, ...syncOption }
       : { enabled: false, public: false, block: null, slots: null, keep: 0, start_timeout: 0, drain_timeout: 0 },
   }
+}
+
+export function projectForSave(f: ReturnType<typeof projectFields>, saved?: Project): Project {
+  const watch = f.mode === 'watch'
+  if (!f.name.trim()) throw new FieldError('f-name', '请填写项目名称。')
+  if (!watch && !f.exe.trim()) throw new FieldError('f-exe', '请填写服务器上的可执行文件路径。')
+  if (!f.port.trim() && ((!watch && f.up) || ((watch || f.htype) && !f.haddr.trim()))) {
+    throw new FieldError('f-port', '请填写端口，范围是 1 到 65535。')
+  }
+  if (f.htype === 'http' && f.hpath.trim() && !f.hpath.trim().startsWith('/')) {
+    throw new FieldError('f-hp', '检查页面的路径应以 / 开头，例如 /ready。')
+  }
+  if (!watch && f.stop_method === 'file' && !f.stop_file.trim()) {
+    throw new FieldError('f-sf', '请填写停止文件路径。')
+  }
+  const p = readProject(f, saved)
+  if (!p.update.enabled) return p
+  const [a, b] = p.update.slots!
+  if (a === p.port || b === p.port) {
+    throw new FieldError(a === p.port ? 'f-s1' : 'f-s2', '内部端口不能和访问端口相同。')
+  }
+  if (a === b) throw new FieldError(f.slot2.trim() ? 'f-s2' : 'f-s1', '请为新旧版本指定两个不同的内部端口。')
+  return { ...p, ...withWebsitePort(f.portMethod, p.args, p.env) }
+}
+
+// The server also checks paths, launch variables and conflicts against other
+// projects. Keep its message intact, and only link known errors to a field.
+export function errorField(error: Error, project?: Project): string {
+  if (error instanceof FieldError) return error.field
+  const text = error.message
+  const conflict = /^端口 (\d+) 已被项目/.exec(text)
+  if (conflict && project?.update.enabled) {
+    const slot = project.update.slots?.indexOf(Number(conflict[1]))
+    if (slot === 0 || slot === 1) return 'f-s' + (slot + 1)
+  }
+  const fields: [RegExp, string][] = [
+    [/^请填写名称/, 'f-name'], [/^请先停止项目，再改为仅监控/, 'f-mode'],
+    [/^(找不到)?可执行文件|^同步主程序|^主程序(只能|不能)同步/, 'f-exe'], [/^(找不到)?工作目录/, 'f-dir'],
+    [/^端口/, 'f-port'], [/^启动参数/, 'f-args'], [/^环境变量/, 'f-env'], [/^启动前等待/, 'f-wait'],
+    [/^健康检查地址/, 'f-ha'], [/^响应内容规则/, 'f-hb'], [/^停止文件/, 'f-sf'],
+    [/^日志文件/, 'f-files'], [/^禁止外部访问的路径/, 'f-bl'], [/^附加参数/, 'f-asv'],
+  ]
+  return fields.find(([pattern]) => pattern.test(text))?.[1] || ''
 }
