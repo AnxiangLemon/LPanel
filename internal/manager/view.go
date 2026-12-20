@@ -46,6 +46,7 @@ type View struct {
 	ReleasesRev  uint64        `json:"releases_rev,omitempty"`
 	Label        string        `json:"label,omitempty"`
 	Saved        string        `json:"saved,omitempty"`
+	MarkCleared  bool          `json:"mark_cleared,omitempty"`
 	Update       *UpdateView   `json:"update,omitempty"`
 	OldOverdue   bool          `json:"old_overdue,omitempty"`
 	OldUpgraded  int64         `json:"old_upgraded,omitempty"`
@@ -105,6 +106,7 @@ func (u *unit) viewLocked() View {
 		HealthType: c.Health.Type, Health: u.health, WaitingChild: u.awaitingChild(),
 		Overdue: u.overdue, Pending: u.pending(), AutoStart: c.AutoStart, Updates: c.Update.Enabled,
 		Routed: u.routed, Release: u.st.Release, Saved: u.st.Saved,
+		MarkCleared: u.st.Cur != nil && u.st.Cur.MarkCleared,
 	}
 	if c.Mode == config.Watch && v.HealthType == "" {
 		v.HealthType = "tcp"

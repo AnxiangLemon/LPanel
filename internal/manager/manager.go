@@ -216,13 +216,41 @@ func (m *Manager) Deploy(id string, who store.Actor, release string) error {
 	return m.with(id, func(u *unit) error { return u.deploy(who, release) })
 }
 
-// Forget drops the confirmed mark, for when the data source was changed on purpose.
+// Forget lets the next launch establish a new data mark. The current run
+// can keep serving and passing checks, even across a panel restart.
 func (m *Manager) Forget(id string, who store.Actor) error {
 	return m.with(id, func(u *unit) error {
 		u.mu.Lock()
 		defer u.mu.Unlock()
+		// A launch or switch may already have used the old mark.
+		if err := u.canBegin(); err != nil {
+			return err
+		}
+		if u.phase == Unknown {
+			return errors.New(u.reason)
+		}
+		saved := u.st.Saved
+		if saved == "" {
+			return nil
+		}
+		cur := u.st.Cur
+		if cur == nil && u.previous != nil {
+			cur = u.previous.inst // a child may still take over this run
+		}
 		u.st.Saved = ""
+		if cur != nil {
+			cur.MarkCleared = true
+		}
 		err := u.save()
+		if err != nil {
+			u.st.Saved = saved
+			if cur != nil {
+				cur.MarkCleared = false
+			}
+		} else {
+			u.nextCheck = time.Time{}
+			m.Changed()
+		}
 		u.audit(who, "清除数据标识", err, "")
 		return err
 	})

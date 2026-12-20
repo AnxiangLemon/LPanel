@@ -179,7 +179,7 @@ func (u *unit) check(p *process.Proc, inst *instance, cfg config.Project, saved 
 	}
 	u.mu.Lock()
 	u.checking = false
-	if u.proc != p || p.Exited() {
+	if u.proc != p || p.Exited() || saved != u.st.Saved {
 		u.mu.Unlock()
 		return
 	}
@@ -196,7 +196,7 @@ func (u *unit) check(p *process.Proc, inst *instance, cfg config.Project, saved 
 		u.mu.Unlock()
 		return
 	}
-	if mark != "" && u.st.Saved == "" {
+	if mark != "" && u.st.Saved == "" && !inst.MarkCleared {
 		u.st.Saved = mark
 		u.save()
 	}

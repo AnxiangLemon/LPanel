@@ -11,7 +11,7 @@ export interface View {
   health_type: string; health: Health; pid?: number; exe?: string; started?: number
   cpu: number | null; mem: number | null; task?: Task; overdue?: boolean; pending?: boolean
   auto_start: boolean; updates: boolean; routed?: boolean; slots?: Slot[]
-  release?: string; releases_rev?: number; label?: string; saved?: string; update?: UpdateView
+  release?: string; releases_rev?: number; label?: string; saved?: string; mark_cleared?: boolean; update?: UpdateView
   exe_sync?: { status: 'pending' | 'syncing' | 'synced' | 'failed'; message?: string; can_sync?: boolean; manual?: boolean }
   old_overdue?: boolean; old_upgraded?: number; old_inflight?: number; drain_timeout?: number
 }

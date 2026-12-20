@@ -128,6 +128,8 @@ function clearFile() {
 const rollback = (r: Release) => r.state === 'previous' || !!r.deployed
 const pending = ref('')
 const busy = computed(() => !!pending.value || offline.value || A.pending(props.v) || updating.value)
+const canForget = computed(() => !busy.value && !!session.value?.can_change && !!props.v.saved &&
+  !props.v.task && props.v.phase !== 'unknown')
 const canSync = computed(() => !busy.value && canSyncCurrent(props.v, session.value?.can_change))
 const autoRetry = computed(() => props.v.exe_sync?.status === 'failed' && !props.v.exe_sync.manual)
 const canRetrySync = computed(() => !!session.value?.can_change && autoRetry.value &&
@@ -214,10 +216,11 @@ async function remove(r: Release) {
 }
 
 async function forget() {
-  const saved = props.v.saved
-  if (!(await confirm('清除数据标识？', `当前标识：${props.v.saved}\n只有在你有意更换了数据源（例如换了 Redis 实例）时才需要清除。清除后，下一次启动的版本会成为新的标识。`, '清除', true))) return
-  const valid = !!session.value?.can_change && !!saved && saved === props.v.saved
-  await submit('forget', valid, () => post(base.value + 'forget'), '已清除')
+  const { id, saved } = props.v
+  const text = `当前标识：${saved}\n仅在有意更换数据源（如 Redis 实例）时清除。当前进程会继续运行，健康检查不会再写回标识。\n请确认新的连接配置已保存。下次启动项目或切换版本时，面板不会传入旧标识，检查通过后会记录新标识。`
+  if (!(await confirm('清除数据标识？', text, '清除', true))) return
+  const valid = canForget.value && id === props.v.id && saved === props.v.saved
+  await submit('forget', valid, () => post(base.value + 'forget'), '已清除数据标识')
 }
 
 const stateName: Record<string, [string, string]> = { current: ['当前', 'green'], previous: ['上一版', 'blue'], busy: ['使用中', 'amber'] }
@@ -349,7 +352,8 @@ watch(() => props.v.slots?.map(s => s.state).join(), () => nextTick(draw))
         <dt>数据标识</dt>
         <dd>
           <span v-if="v.saved"><span class="mono">{{ v.saved }}</span>，新版必须一致才会切换
-            <button v-if="session?.can_change" class="link s" style="margin-inline-start:8px" :disabled="busy" @click="forget">{{ pending === 'forget' ? '清除中…' : '清除' }}</button></span>
+            <button v-if="session?.can_change" class="link s" style="margin-inline-start:8px" :disabled="!canForget" @click="forget">{{ pending === 'forget' ? '清除中…' : '清除' }}</button></span>
+          <span v-else-if="v.mark_cleared" class="s" role="status">已清除。重启项目或切换版本后，面板会从新进程的健康检查中记录标识。</span>
           <span v-else class="s">未记录{{ v.health_type === 'http' ? '' : '（需要 HTTP 检查）' }}</span>
         </dd>
       </dl>

@@ -50,14 +50,15 @@ const (
 // instance is one run of a managed program, as remembered on disk.
 type instance struct {
 	process.Identity
-	Port       int    `json:"port"`
-	Slot       int    `json:"slot"` // -1 when the program owns its public port
-	DeployID   string `json:"deploy_id"`
-	Release    string `json:"release,omitempty"`
-	Selected   bool   `json:"selected,omitempty"` // explicit deployment while the site was stopped
-	Dir        string `json:"dir"`
-	StopMethod string `json:"stop_method"`
-	StopFile   string `json:"stop_file,omitempty"`
+	Port        int    `json:"port"`
+	Slot        int    `json:"slot"` // -1 when the program owns its public port
+	DeployID    string `json:"deploy_id"`
+	Release     string `json:"release,omitempty"`
+	Selected    bool   `json:"selected,omitempty"`     // explicit deployment while the site was stopped
+	MarkCleared bool   `json:"mark_cleared,omitempty"` // never learn the data mark again from this run
+	Dir         string `json:"dir"`
+	StopMethod  string `json:"stop_method"`
+	StopFile    string `json:"stop_file,omitempty"`
 }
 
 func (i *instance) target() string { return "127.0.0.1:" + strconv.Itoa(i.Port) }
@@ -170,18 +171,26 @@ func (u *unit) audit(who store.Actor, action string, err error, detail string) {
 	u.m.Audit.Add(who, u.id, action, err, detail)
 }
 
-// begin claims the project for one operation. Callers hold mu.
-func (u *unit) begin(name string, who store.Actor) (*task, error) {
+// canBegin checks that an operation has exclusive access. Callers hold mu.
+func (u *unit) canBegin() error {
 	if u.removed {
-		return nil, errors.New("项目已移除")
+		return errors.New("项目已移除")
 	}
 	if u.task != nil {
-		return nil, fmt.Errorf("正在执行“%s”，请稍后再试", u.task.name)
+		return fmt.Errorf("正在执行“%s”，请稍后再试", u.task.name)
 	}
 	if u.st.Next != nil {
 		// A switch with no task left to finish it needs recovery at startup.
 		// An automatic restart or health check must not change its route.
-		return nil, errUnresolved
+		return errUnresolved
+	}
+	return nil
+}
+
+// begin claims the project for one operation. Callers hold mu.
+func (u *unit) begin(name string, who store.Actor) (*task, error) {
+	if err := u.canBegin(); err != nil {
+		return nil, err
 	}
 	return u.newTask(name, who), nil
 }
