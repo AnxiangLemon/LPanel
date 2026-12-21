@@ -1,4 +1,4 @@
-import type { PortConflict, View } from './api'
+import type { PortConflict, Preflight, View } from './api'
 
 const pausedConflict = (v: View) => v.mode === 'guard' && v.phase === 'failed' && !!v.port_conflict && !v.retry_at
 
@@ -60,6 +60,23 @@ export function killTarget(v: View, old = false) {
   if (old ? !v.old_overdue : !projectControls(v).kill) return
   const p = old ? v.slots?.find(s => s.state === 'drain') : v
   if (p?.pid) return { pid: p.pid, started: p.started }
+}
+
+// Recheck the project after the preflight request and again after confirmation.
+export function sameDeployment(v: View, selected: View) {
+  return v.updates && v.id === selected.id && v.pid === selected.pid && v.started === selected.started &&
+    v.phase === selected.phase && v.release === selected.release && v.releases_rev === selected.releases_rev &&
+    v.port === selected.port && !!v.pending === !!selected.pending && !!v.exe_sync === !!selected.exe_sync
+}
+
+export function deployMessage(v: View, back: boolean, check: Preflight) {
+  const resources = [check.summary, ...(check.warnings || []).map(w => '• ' + w)].filter(Boolean).join('\n')
+  const text = v.pid
+    ? '目标版本通过检查后才开始接收新请求。切换后如果复核失败，面板会尝试切回原版本。\n耗时过长的请求和 WebSocket 连接可能中断。'
+    : '项目没有运行，会直接用这个版本启动。'
+  const extra = back ? '\n回退会启动旧版本，不会撤销数据库或共享配置的变更。' : ''
+  const copy = v.exe_sync ? '\n成功后会把主程序同步到原路径，保留原配置和依赖文件。' : ''
+  return [resources, text + extra + copy].filter(Boolean).join('\n\n')
 }
 
 // The release or its process can change while fetching the path or confirming it.

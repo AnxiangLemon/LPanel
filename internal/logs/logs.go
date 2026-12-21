@@ -19,43 +19,16 @@ import (
 	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
-// Rotate copies path to path.1 and empties it once it exceeds max bytes. The
-// program keeps its handle, so renaming is not an option. Lines written
-// between copy and truncate are lost.
-func Rotate(path string, max int64, keep int) error {
-	st, err := os.Stat(path)
-	if err != nil || st.Size() <= max {
-		return nil
-	}
-	shift(path, keep)
-	if keep > 1 {
-		if err := copyFile(path, path+".1"); err != nil {
+// The live file counts towards keep. Let rename replace the last backup
+// instead of deleting it first, particularly when an archive is busy.
+func shift(path string, keep int) error {
+	for i := keep - 2; i >= 1; i-- {
+		from, to := path+"."+strconv.Itoa(i), path+"."+strconv.Itoa(i+1)
+		if err := os.Rename(from, to); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
-	return os.Truncate(path, 0)
-}
-
-// shift makes room for a new path.1; the live file counts towards keep.
-func shift(path string, keep int) {
-	os.Remove(path + "." + strconv.Itoa(keep-1))
-	for i := keep - 2; i >= 1; i-- {
-		os.Rename(path+"."+strconv.Itoa(i), path+"."+strconv.Itoa(i+1))
-	}
-}
-
-func copyFile(from, to string) error {
-	in, err := os.Open(from)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.OpenFile(to, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o640)
-	if err != nil {
-		return err
-	}
-	_, err = io.Copy(out, in)
-	return errors.Join(err, out.Close())
+	return nil
 }
 
 // Writer is a rotating file for the panel's and the gate's own messages.
@@ -76,8 +49,9 @@ func (w *Writer) Write(b []byte) (int, error) {
 		w.f.Close()
 		w.f = nil
 		if w.Keep > 1 {
-			shift(w.Path, w.Keep)
-			os.Rename(w.Path, w.Path+".1")
+			if shift(w.Path, w.Keep) == nil {
+				os.Rename(w.Path, w.Path+".1")
+			}
 		} else {
 			os.Remove(w.Path)
 		}

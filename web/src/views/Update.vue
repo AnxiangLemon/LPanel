@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ApiError, call, get, post, q, upload, type Project, type Release, type View } from '../api'
+import { ApiError, call, get, post, q, upload, type Preflight, type Project, type Release, type View } from '../api'
 import { bytes, platformName, time } from '../fmt'
-import { canSyncCurrent } from '../projectControls'
+import { canSyncCurrent, deployMessage, sameDeployment } from '../projectControls'
 import { act, confirm, guardLeave, offline, say, session } from '../state'
 import * as A from '../actions'
 
 const props = defineProps<{ v: View }>()
+const archiveFormats = 'ZIP、7z、.tar.gz 或 .tgz'
 const base = computed(() => `projects/${encodeURIComponent(props.v.id)}/`)
 const releases = ref<Release[] | null>(null)
 const listError = ref('')
@@ -100,8 +101,8 @@ function selectFile(files: FileList, folder = false) {
   file.value = null
   lastUpload.value = undefined
   uploadError.value = ''
-  if (files.length !== 1) uploadError.value = '一次只能上传一个文件。多个文件请先打包为 ZIP 或 7z。'
-  else if (folder) uploadError.value = '请先把文件夹打包为 ZIP 或 7z。'
+  if (files.length !== 1) uploadError.value = `一次只能上传一个文件。多个文件请先打包为 ${archiveFormats}。`
+  else if (folder) uploadError.value = `请先把文件夹打包为 ${archiveFormats}。`
   else if (!files[0].size) uploadError.value = '文件是空的，请重新选择。'
   else if (files[0].size > 2 * 1024 ** 3) uploadError.value = '文件超过 2 GB，请重新选择。'
   else file.value = files[0]
@@ -156,18 +157,28 @@ async function submit(key: string, valid: boolean, run: () => Promise<unknown>, 
 }
 
 async function deploy(r: Release) {
+  if (closed || cannotDeploy.value || r.id === props.v.release || !unchanged(r)) return
+  const selected = props.v
+  const valid = () => !cannotDeploy.value && sameDeployment(props.v, selected) && !!unchanged(r)
+  const path = `${base.value}releases/${encodeURIComponent(r.id)}/`
+  let report: Preflight
+  pending.value = 'check-' + r.id
+  try {
+    report = await get<Preflight>(path + 'preflight')
+  } catch (e) {
+    if (!closed) say((e as Error).message, true)
+    return
+  } finally {
+    pending.value = ''
+  }
+  if (closed) return
+  if (!valid()) {
+    say('项目或版本状态已变化，请重新核对后再操作。', true)
+    return
+  }
   const back = rollback(r)
-  const { pid, started, release } = props.v
-  const sync = !!props.v.exe_sync
-  const text = pid
-    ? '目标版本通过检查后才开始接收新请求。切换后如果复核失败，面板会尝试切回原版本。\n耗时过长的请求和 WebSocket 连接可能中断。'
-    : '项目没有运行，会直接用这个版本启动。'
-  const extra = back ? '\n回退会启动旧版本，不会撤销数据库或共享配置的变更。' : ''
-  const copy = sync ? '\n成功后会把主程序同步到原路径，保留原配置和依赖文件。' : ''
-  if (!(await confirm(`${back ? '回退' : '更新'}到 ${r.label}？`, text + extra + copy, back ? '回退' : '开始更新'))) return
-  const valid = !cannotDeploy.value && pid === props.v.pid && started === props.v.started &&
-    release === props.v.release && release !== r.id && sync === !!props.v.exe_sync && !!unchanged(r)
-  await submit('deploy-' + r.id, valid, () => post(`${base.value}releases/${r.id}/deploy`), `已请求${back ? '回退' : '切换'}到 ${r.label}`)
+  if (!(await confirm(`${back ? '回退' : '更新'}到 ${r.label}？`, deployMessage(selected, back, report), back ? '回退' : '开始更新'))) return
+  await submit('deploy-' + r.id, valid(), () => post(path + 'deploy'), `已请求${back ? '回退' : '切换'}到 ${r.label}`)
 }
 
 async function retrySync() {
@@ -314,7 +325,7 @@ watch(() => props.v.slots?.map(s => s.state).join(), () => nextTick(draw))
           <span id="up-name" class="name" :class="{ s: !file }" role="status">{{ file ? `${file.name}（${bytes(file.size)}）` : '或把文件拖到这里' }}</span>
           <button v-if="file && !uploading" type="button" class="sm" @click="clearFile">清空选择</button>
         </div>
-        <small id="up-hint">支持单个程序文件、ZIP 或 7z，最大 2 GB。压缩包请勿加密或分卷。上传后请在版本列表里切换。<br>
+        <small id="up-hint">支持单个程序文件、{{ archiveFormats }}，最大 2 GB。压缩包请勿加密或分卷。上传后请在版本列表里切换。<br>
           单文件自动改为登记名。压缩包根目录或唯一顶层文件夹内优先使用同名程序，只有一个可识别的主程序时也可自动改名。</small>
         <p v-if="uploadError" class="note bad" role="alert">{{ uploadError }}</p>
         <input v-model="label" :disabled="uploading" placeholder="版本说明，例如 v1.0.17（可不填）" aria-label="版本说明">
@@ -387,7 +398,7 @@ watch(() => props.v.slots?.map(s => s.state).join(), () => nextTick(draw))
           <td data-l="SHA256" class="mono" :title="r.sha256">{{ r.sha256.slice(0, 12) }}</td>
           <td class="wide">
             <div class="acts">
-              <button v-if="r.id !== v.release" class="sm" :disabled="cannotDeploy" @click="deploy(r)">{{ pending === 'deploy-' + r.id ? '提交中…' : rollback(r) ? '回退到这个版本' : '切换到这个版本' }}</button>
+              <button v-if="r.id !== v.release" class="sm" :disabled="cannotDeploy" @click="deploy(r)">{{ pending === 'check-' + r.id ? '检查中…' : pending === 'deploy-' + r.id ? '提交中…' : rollback(r) ? '回退到这个版本' : '切换到这个版本' }}</button>
               <button v-if="session?.can_change && !r.state && r.id !== v.release" class="sm danger" :disabled="busy" @click="remove(r)">{{ pending === 'delete-' + r.id ? '删除中…' : '删除' }}</button>
             </div>
           </td>

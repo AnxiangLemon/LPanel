@@ -68,6 +68,10 @@ const health = computed(() => {
       <dl>
         <dt>进程号</dt>
         <dd class="mono"><span>{{ v.pid || '无' }}</span><CopyButton v-if="v.pid" :text="String(v.pid)" label="复制进程号" /></dd>
+        <template v-if="v.run_user && v.mode !== 'watch'">
+          <dt>运行用户</dt>
+          <dd class="mono"><span>{{ v.run_user }}</span><span v-if="v.run_user === 'root'" class="pill amber cn">超级用户</span></dd>
+        </template>
         <dt>可执行文件</dt>
         <dd class="mono"><span>{{ v.exe || '—' }}</span><CopyButton v-if="v.exe" :text="v.exe" label="复制路径" /></dd>
         <dt>端口</dt>

@@ -1,7 +1,9 @@
 package manager
 
 import (
+	"archive/tar"
 	"archive/zip"
+	"compress/gzip"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -14,7 +16,11 @@ import (
 )
 
 func archiveExt(name string) string {
-	switch ext := strings.ToLower(filepath.Ext(name)); ext {
+	name = strings.ToLower(name)
+	if strings.HasSuffix(name, ".tar.gz") || strings.HasSuffix(name, ".tgz") {
+		return ".tar.gz" // reuse identical uploads under either spelling
+	}
+	switch ext := filepath.Ext(name); ext {
 	case ".zip", ".7z":
 		return ext
 	default:
@@ -22,15 +28,17 @@ func archiveExt(name string) string {
 	}
 }
 
-// Both formats use the same staging directory, path checks and output budget.
+// All formats use the same staging directory, path checks and output budget.
 func unpack(src, dir, ext string) error {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
-	dst := extraction{root: root, left: maxUnpacked}
+	dst := extraction{root: root, left: maxUnpacked, space: diskBudget{dir: dir}}
 	switch ext {
+	case ".tar.gz":
+		return dst.tarGz(src)
 	case ".zip":
 		z, err := zip.OpenReader(src)
 		if err != nil {
@@ -62,9 +70,54 @@ func unpack(src, dir, ext string) error {
 	return nil
 }
 
+func (d *extraction) tarGz(src string) error {
+	f, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return errors.New("tar.gz 压缩包无法打开，请检查文件格式及完整性")
+	}
+	defer gz.Close()
+	// Bound the entire stream, including headers and padding not counted by add.
+	stream := &io.LimitedReader{R: gz, N: maxUnpacked + 64<<20}
+	tr := tar.NewReader(stream)
+	open := func() (io.ReadCloser, error) { return io.NopCloser(tr), nil }
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("tar.gz 压缩包不完整或已损坏：%w", err)
+		}
+		switch h.Typeflag {
+		case tar.TypeXGlobalHeader:
+			continue // metadata emitted by e.g. git archive
+		case tar.TypeDir, tar.TypeReg:
+			if err := d.add(h.Name, h.FileInfo().Mode(), uint64(h.Size), 0, open); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("压缩包中有不支持的文件类型：%s", h.Name)
+		}
+	}
+	// tar ends before gzip's trailer. Read through padding to verify the CRC.
+	if _, err := io.Copy(io.Discard, stream); err != nil {
+		return fmt.Errorf("tar.gz 压缩包不完整或已损坏：%w", err)
+	}
+	if stream.N == 0 {
+		return errors.New("tar.gz 解压数据（含文件头及填充）超过限制")
+	}
+	return nil
+}
+
 type extraction struct {
-	root *os.Root
-	left uint64
+	root  *os.Root
+	left  uint64
+	space diskBudget
 }
 
 func (d *extraction) add(name string, mode os.FileMode, size uint64, crc uint32, open func() (io.ReadCloser, error)) error {
@@ -80,6 +133,9 @@ func (d *extraction) add(name string, mode os.FileMode, size uint64, crc uint32,
 	}
 	if size > d.left {
 		return errors.New("解压后的文件超过 4 GB")
+	}
+	if err := d.space.reserve(size); err != nil {
+		return err
 	}
 	if err := d.root.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err

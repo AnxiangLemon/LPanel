@@ -78,7 +78,10 @@ async function restartGate() {
       <div class="field"><span>远程变更</span><span>{{ s.allow_remote_changes ? '已开启：远程也能添加项目、修改启动命令、上传版本' : '未开启：只有在服务器本机才能添加项目、修改启动命令、上传版本' }}</span></div>
       <div class="field"><span>允许的来源</span><span class="mono">{{ s.allow_ips?.length ? s.allow_ips.join(', ') : '不限制' }}</span></div>
       <div class="field"><span>登录有效期</span><span>{{ s.session_hours }} 小时</span></div>
-      <div class="field"><span>控制台日志</span><span>单个 {{ s.log_size_mb }} MB，保留 {{ s.log_keep }} 份</span></div>
+      <div class="field">
+        <span>控制台日志</span><span>单个 {{ s.log_size_mb }} MB，保留 {{ s.log_keep }} 份</span>
+        <small v-if="s.log_total_mb">各项目合计超过 {{ s.log_total_mb }} MB 时优先清理旧归档，保留正在写入的日志。</small>
+      </div>
       <div class="field"><span>面板数据目录</span><span class="mono">{{ s.dir }} <CopyButton v-if="s.dir" :text="s.dir" label="复制面板数据目录" /></span></div>
     </section>
   </template>

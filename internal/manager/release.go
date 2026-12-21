@@ -103,11 +103,19 @@ func (u *unit) ensureRelease(cfg config.Project) (Release, error) {
 		r, err := u.release(id)
 		if err == nil {
 			r.Platform, err = inspectProgram(u.exeIn(cfg, id))
+			if err == nil {
+				err = checkReleaseFiles(cfg, u.exeIn(cfg, id))
+			}
 			if !errors.Is(err, os.ErrNotExist) {
 				return r, err
 			}
 		}
 		return Release{}, fmt.Errorf("版本 %s 的文件不完整，请重新上传或选择其他版本", id)
+	}
+	// The first import contains only the executable. Don't select an
+	// incomplete version when the project requires additional files.
+	if err := checkFirstImport(cfg); err != nil {
+		return Release{}, err
 	}
 	f, err := os.Open(cfg.Exe)
 	if err != nil {
@@ -116,6 +124,9 @@ func (u *unit) ensureRelease(cfg config.Project) (Release, error) {
 	defer f.Close()
 	r, err := u.importFile(cfg, f, filepath.Base(cfg.Exe), "首次导入")
 	if err != nil {
+		return Release{}, err
+	}
+	if err := checkReleaseFiles(cfg, u.exeIn(cfg, r.ID)); err != nil {
 		return Release{}, err
 	}
 	u.mu.Lock()
@@ -225,7 +236,8 @@ func receive(path string, in io.Reader) (sum string, size int64, err error) {
 		return "", 0, err
 	}
 	h := sha256.New()
-	size, err = io.Copy(io.MultiWriter(f, h), io.LimitReader(in, maxUpload+1))
+	w := &uploadWriter{out: io.MultiWriter(f, h), space: diskBudget{dir: filepath.Dir(path)}}
+	size, err = io.Copy(w, io.LimitReader(in, maxUpload+1))
 	if err == nil {
 		err = f.Sync()
 	}

@@ -38,6 +38,9 @@ type sysProc struct {
 
 const access = windows.PROCESS_QUERY_LIMITED_INFORMATION | windows.SYNCHRONIZE | windows.PROCESS_TERMINATE
 
+func (s Spec) prepare(*exec.Cmd) error { return nil }
+func (p *Proc) RunUser() string        { return "" }
+
 func start(cmd *exec.Cmd) (*Proc, error) {
 	// "Ignore Ctrl+C" is inherited. If whatever launched the panel had it set,
 	// programs started here could never be asked to exit, so clear it first.

@@ -47,6 +47,30 @@ const legacy = {
   update: { enabled: true, slots: [8081, 8082], public: false, block: null, keep: 3, start_timeout: 60, drain_timeout: 30 },
 }
 
+test('Linux identity is optional, requires a user for a group, and is dropped in watch mode', () => {
+  const original = { ...legacy, linux: { user: 'app', group: '1002' } }
+  const f = projectFields(original)
+  assert.deepEqual(projectForSave(f, original), original)
+  assert.deepEqual(projectForSave({ ...f, user: ' 1001 ', group: '' }, original).linux, { user: '1001' })
+  assert.deepEqual(projectForSave({ ...f, user: '', group: '' }, original), legacy)
+  assert.throws(() => projectForSave({ ...f, user: ' ' }, original), e => errorField(e) === 'f-user')
+  assert.equal(errorField(new Error('Linux 运行组无效')), 'f-group')
+  assert.equal('linux' in projectForSave({ ...f, mode: 'watch', user: '' }, original), false)
+  const windows = { ...legacy, exe: 'C:\\site\\app.exe', workdir: 'C:\\site' }
+  assert.deepEqual(projectForSave(projectFields(windows), windows), windows)
+})
+
+test('required release files survive edits and can be removed without changing other settings', () => {
+  const f = { ...projectFields(legacy), required_files: ' static/app.js \n\nlib/app data.dat\n' }
+  const p = projectForSave(f, legacy)
+  assert.deepEqual(p.update.required_files, ['static/app.js', 'lib/app data.dat'])
+  const fields = projectFields(p)
+  assert.equal(fields.required_files, 'static/app.js\nlib/app data.dat')
+  assert.deepEqual(projectForSave(fields, p), p)
+  assert.deepEqual(projectForSave({ ...fields, required_files: '' }, p), legacy)
+  assert.equal(errorField(new Error('必需文件请填写版本目录内的相对路径')), 'f-required')
+})
+
 test('syncing the active program is opt-in, confirms a new target and stops outside rollout mode', () => {
   const f = projectFields(legacy)
   assert.equal(f.sync_exe, false)

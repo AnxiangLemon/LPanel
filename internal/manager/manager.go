@@ -36,6 +36,7 @@ type Manager struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
+	logWG  sync.WaitGroup
 
 	mu       sync.Mutex
 	units    []*unit // replaced, never modified in place
@@ -62,6 +63,7 @@ func New(dir, version string, panel *config.Panel, svc GateService, lg *log.Logg
 		return nil, err
 	}
 	m.ctx, m.cancel = context.WithCancel(context.Background())
+	m.last = process.ReadSample(dir)
 	m.dropUnfinishedUploads()
 	var routes map[string]string // nil when the gate's actual state is unknown
 	if slices.ContainsFunc(list, func(p config.Project) bool { return p.Update.Enabled }) {
@@ -90,12 +92,14 @@ func New(dir, version string, panel *config.Panel, svc GateService, lg *log.Logg
 		u.resume(routes)
 	}
 	go m.loop()
+	m.logWG.Go(m.rotateLoop)
 	return m, nil
 }
 
 // Close stops supervising. Programs and the gate keep running.
 func (m *Manager) Close() {
 	m.cancel()
+	m.logWG.Wait()
 	for _, u := range m.all() {
 		u.mu.Lock()
 		u.unschedule()
@@ -122,7 +126,7 @@ func (m *Manager) find(id string) (*unit, error) {
 func (m *Manager) loop() {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
-	var sampled, rotated, gated time.Time
+	var sampled, gated time.Time
 	for {
 		select {
 		case <-m.ctx.Done():
@@ -141,10 +145,6 @@ func (m *Manager) loop() {
 			sampled = now
 			m.sample(now)
 			m.Changed()
-		}
-		if now.Sub(rotated) >= 10*time.Second {
-			rotated = now
-			m.rotate()
 		}
 		if now.Sub(gated) >= 2*time.Second {
 			gated = now
@@ -502,6 +502,10 @@ func (m *Manager) Releases(id string) ([]Release, error) {
 }
 
 func (m *Manager) Upload(id string, who store.Actor, in io.Reader, name, label string) (Release, error) {
+	return m.UploadSized(id, who, in, name, label, -1)
+}
+
+func (m *Manager) UploadSized(id string, who store.Actor, in io.Reader, name, label string, size int64) (Release, error) {
 	u, err := m.find(id)
 	if err != nil {
 		return Release{}, err
@@ -520,7 +524,19 @@ func (m *Manager) Upload(id string, who store.Actor, in io.Reader, name, label s
 		return Release{}, errors.New("正在接收另一个文件，请稍后再试")
 	}
 	defer func() { u.mu.Lock(); u.uploading = false; u.mu.Unlock() }()
-	r, err := u.importFile(cfg, in, name, label)
+	var r Release
+	// Content-Length is an early check only. The streaming limits also apply
+	// to chunked requests and clients that misreport the size.
+	if size > maxUpload {
+		err = errors.New("文件超过 2 GB")
+	} else if size > 0 {
+		if err = os.MkdirAll(u.releaseRoot(), 0o755); err == nil {
+			err = (&diskBudget{dir: u.releaseRoot()}).reserve(uint64(size))
+		}
+	}
+	if err == nil {
+		r, err = u.importFile(cfg, in, name, label)
+	}
 	detail := ""
 	if err == nil {
 		detail = r.Label + "，SHA256 " + r.SHA256[:12]

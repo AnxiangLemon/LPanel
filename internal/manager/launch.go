@@ -127,6 +127,29 @@ func (u *unit) waitFor(t *task, addrs []string) error {
 	return nil
 }
 
+func launchSpec(cfg config.Project, exe string) (process.Spec, error) {
+	s := process.Spec{Exe: exe, Dir: cfg.Workdir, User: cfg.Linux.User, Group: cfg.Linux.Group}
+	if cfg.Update.Enabled || cfg.Linux.User != "" {
+		if err := checkInterpreter(&s); err != nil {
+			return s, err
+		}
+	}
+	if cfg.Update.Enabled {
+		for _, name := range cfg.Update.RequiredFiles {
+			s.ReadFiles = append(s.ReadFiles, filepath.Join(filepath.Dir(exe), name))
+		}
+	}
+	return s, nil
+}
+
+func checkLaunchAccess(cfg config.Project, exe string) error {
+	s, err := launchSpec(cfg, exe)
+	if err != nil {
+		return err
+	}
+	return s.CheckAccess()
+}
+
 // spawn starts one copy of the program with its placeholders filled in.
 func (u *unit) spawn(cfg config.Project, exe string, slot, port int, release string) (*process.Proc, *instance, error) {
 	if port > 0 {
@@ -136,7 +159,7 @@ func (u *unit) spawn(cfg config.Project, exe string, slot, port int, release str
 	}
 	id := make([]byte, 16)
 	rand.Read(id)
-	inst := &instance{Port: port, Slot: slot, DeployID: hex.EncodeToString(id), Release: release, Dir: filepath.Dir(exe), StopMethod: cfg.Stop.Method}
+	inst := &instance{Port: port, Slot: slot, DeployID: hex.EncodeToString(id), Release: release, Dir: filepath.Dir(exe), StopMethod: cfg.Stop.Method, Linux: cfg.Linux}
 	vars := inst.vars()
 	u.mu.Lock()
 	vars["saved"] = u.st.Saved
@@ -145,7 +168,11 @@ func (u *unit) spawn(cfg config.Project, exe string, slot, port int, release str
 	if vars["saved"] != "" {
 		args = append(args[:len(args):len(args)], cfg.ArgsIfSaved...)
 	}
-	s := process.Spec{Exe: exe, Dir: cfg.Workdir, Log: u.consolePath(cfg)}
+	s, err := launchSpec(cfg, exe)
+	if err != nil {
+		return nil, nil, err
+	}
+	s.Log = u.consolePath(cfg)
 	for _, a := range args {
 		s.Args = append(s.Args, config.Expand(a, vars))
 	}

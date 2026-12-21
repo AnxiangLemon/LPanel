@@ -43,8 +43,9 @@ type Web struct {
 }
 
 type Logs struct {
-	MaxSizeMB int `toml:"max_size_mb"`
-	Keep      int `toml:"keep"`
+	MaxSizeMB  int `toml:"max_size_mb"`
+	Keep       int `toml:"keep"`
+	MaxTotalMB int `toml:"max_total_mb"`
 }
 
 const template = `# LPanel 配置。修改后重启面板生效，正在运行的项目不受影响。
@@ -78,6 +79,8 @@ trusted_proxies = ["127.0.0.1", "::1"]
 # 面板收集的控制台输出：单个文件大小和保留份数
 max_size_mb = 20
 keep = 5
+# 所有项目控制台日志的总大小（MB），0 不限。超出时从最旧的归档开始清理，不删除当前文件。
+max_total_mb = 0
 `
 
 // Load reads dir/config.toml, creating it with defaults on first run.
@@ -104,6 +107,10 @@ func Load(dir string) (*Panel, error) {
 	}
 	if p.Web.SessionHours < 1 || p.Logs.MaxSizeMB < 1 || p.Logs.Keep < 1 {
 		return nil, errors.New("config.toml：session_hours、max_size_mb 和 keep 都必须大于 0")
+	}
+	const maxMB = (1<<63 - 1) >> 20
+	if p.Logs.MaxTotalMB < 0 || int64(p.Logs.MaxTotalMB) > maxMB || int64(p.Logs.MaxSizeMB) > maxMB {
+		return nil, errors.New("config.toml：max_total_mb 不能为负数，max_size_mb 和 max_total_mb 不能超过可表示的文件大小")
 	}
 	if _, err := gate.ParseTrust(p.Gate.TrustedProxies); err != nil {
 		return nil, fmt.Errorf("config.toml：trusted_proxies 中的 %w", err)

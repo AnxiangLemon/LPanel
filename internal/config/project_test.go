@@ -1,10 +1,77 @@
 package config
 
 import (
+	"encoding/json"
+	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
+
+func TestLaunchSettingsRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	p := Project{ID: "site", Name: "Site", Mode: Guard, Exe: filepath.Join(dir, "site"), Port: 8000,
+		Args: []string{"--port={{port}}"}, Update: Update{Enabled: true, Slots: []int{8001, 8002}}}
+	p.Normalize()
+	if err := SaveProjects(dir, []Project{p}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "projects.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	api, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{string(raw), string(api)} {
+		if strings.Contains(s, `"linux"`) || strings.Contains(s, "[project.linux]") || strings.Contains(s, "required_files") {
+			t.Fatalf("unexpected new settings for legacy project: %s", s)
+		}
+	}
+	p.Linux = Linux{Group: "app"}
+	if err := p.Validate(); err == nil {
+		t.Fatal("accepted group without user")
+	}
+	p.Linux.User = " app "
+	if runtime.GOOS != "linux" {
+		if err := p.Validate(); err == nil {
+			t.Fatal("silently ignored Linux credentials")
+		}
+		p.Linux = Linux{}
+	}
+	p.Update.RequiredFiles = []string{"  ", ` static\app.js `, "settings.json"}
+	p.Normalize()
+	if err := p.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveProjects(dir, []Project{p}); err != nil {
+		t.Fatal(err)
+	}
+	list, err := LoadProjects(dir)
+	if err != nil || len(list) != 1 || list[0].Linux != p.Linux ||
+		!slices.Equal(list[0].Update.RequiredFiles, []string{"static/app.js", "settings.json"}) {
+		t.Fatalf("settings lost: %+v %v", list, err)
+	}
+	for _, path := range []string{".", "..", "sub/../a", `sub\..\a`, "/a", `C:\a`, "{{port}}", "file\x00"} {
+		p.Update.RequiredFiles = []string{path}
+		p.Normalize()
+		if err := p.Validate(); err == nil || !strings.Contains(err.Error(), "必需文件") {
+			t.Errorf("accepted %q: %v", path, err)
+		}
+	}
+	p.Update.RequiredFiles = slices.Repeat([]string{"file"}, 65)
+	if err := p.Validate(); err == nil {
+		t.Fatal("accepted too many required files")
+	}
+	p.Mode = Watch
+	p.Normalize()
+	if p.Linux != (Linux{}) || len(p.Update.RequiredFiles) != 0 {
+		t.Fatal("watched program retained launch settings")
+	}
+}
 
 func TestUpdateTimeouts(t *testing.T) {
 	dir, _ := filepath.Abs(t.TempDir())

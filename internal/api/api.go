@@ -70,6 +70,9 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/events", s.login(http.HandlerFunc(s.events)))
 
 	user("GET /api/projects/{id}/releases", func(_ http.ResponseWriter, r *http.Request) (any, error) { return s.M.Releases(r.PathValue("id")) })
+	user("GET /api/projects/{id}/releases/{rid}/preflight", func(_ http.ResponseWriter, r *http.Request) (any, error) {
+		return s.M.Preflight(r.PathValue("id"), r.PathValue("rid"))
+	})
 	// Choosing among versions already on the server runs nothing new.
 	user("POST /api/projects/{id}/releases/{rid}/deploy", func(_ http.ResponseWriter, r *http.Request) (any, error) {
 		return nil, s.M.Deploy(r.PathValue("id"), who(r), r.PathValue("rid"))
@@ -311,7 +314,7 @@ func (s *Server) settings(_ http.ResponseWriter, r *http.Request) (any, error) {
 	return map[string]any{
 		"listen": c.Web.Listen, "allow_remote_changes": c.Web.AllowRemoteChanges, "allow_ips": c.Web.AllowIPs,
 		"session_hours": c.Web.SessionHours, "https": c.Web.TLSCert != "", "log_size_mb": c.Logs.MaxSizeMB,
-		"log_keep": c.Logs.Keep, "dir": s.M.Dir, "version": s.M.Version, "service": s.Service,
+		"log_keep": c.Logs.Keep, "log_total_mb": c.Logs.MaxTotalMB, "dir": s.M.Dir, "version": s.M.Version, "service": s.Service,
 	}, nil
 }
 
@@ -362,7 +365,7 @@ func (s *Server) syncCurrent(w http.ResponseWriter, r *http.Request) (any, error
 func (s *Server) upload(_ http.ResponseWriter, r *http.Request) (any, error) {
 	q := r.URL.Query()
 	name := path.Base(strings.ReplaceAll(q.Get("name"), `\`, "/"))
-	return s.M.Upload(r.PathValue("id"), who(r), r.Body, name, q.Get("label"))
+	return s.M.UploadSized(r.PathValue("id"), who(r), r.Body, name, q.Get("label"), r.ContentLength)
 }
 
 func (s *Server) source(r *http.Request) (logs.Source, error) {

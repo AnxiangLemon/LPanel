@@ -55,6 +55,7 @@ export function projectFields(p?: Project) {
   const h = p?.health, u = p?.update
   return {
     name: p?.name ?? '', mode: p?.mode ?? 'guard', exe: p?.exe ?? '', workdir: p?.workdir ?? '',
+    user: p?.linux?.user ?? '', group: p?.linux?.group ?? '',
     args: join(p?.args), args_if_saved: join(p?.args_if_saved), env: envText(p?.env),
     port: p?.port ? String(p.port) : '', auto_start: p?.auto_start ?? true, wait_for: join(p?.wait_for),
     htype: h?.type ?? '', haddr: h?.addr ?? '', hpath: h?.path || '/', hstatus: String(h?.status || 200),
@@ -62,7 +63,7 @@ export function projectFields(p?: Project) {
     stop_method: p?.stop.method || 'signal', stop_file: p?.stop.file ?? '', stop_timeout: String(p?.stop.timeout || 30),
     discard: p?.logs.discard ?? false, files: join(p?.logs.files),
     up: u?.enabled ?? false, portMethod: '' as PortMethod, slot1: String(u?.slots?.[0] || ''), slot2: String(u?.slots?.[1] || ''),
-    sync_exe: !!(u?.enabled && u.sync_exe),
+    sync_exe: !!(u?.enabled && u.sync_exe), required_files: join(u?.required_files),
     public: u?.public ?? false, block: join(u?.block), keep: String(u?.keep || 3),
     start_timeout: String(u?.start_timeout || 60), drain_timeout: String(u?.drain_timeout || 30),
   }
@@ -107,6 +108,10 @@ export function readProject(f: ReturnType<typeof projectFields>, saved?: Project
   const watch = f.mode === 'watch'
   const sync = f.up && !watch && f.sync_exe
   const syncOption = sync || saved?.update.sync_exe !== undefined ? { sync_exe: sync } : {}
+  const user = f.user.trim(), group = f.group.trim()
+  if (!watch && group && !user) throw new FieldError('f-user', '指定运行组时，请同时填写运行用户。')
+  const linux = group ? { user, group } : { user }
+  const required = lines(f.required_files, saved?.update.required_files)
   const port = integer(f.port, 'f-port', '端口', 65535)
   const slots = suggestedSlots(port)
   const http = f.htype === 'http'
@@ -119,6 +124,7 @@ export function readProject(f: ReturnType<typeof projectFields>, saved?: Project
   }
   return {
     id: saved?.id ?? '', name: f.name, mode: f.mode, exe: f.exe, workdir: f.workdir,
+    ...(!watch && user ? { linux } : {}),
     args: lines(f.args, saved?.args), args_if_saved: lines(f.args_if_saved, saved?.args_if_saved),
     env: watch ? null : parseEnv(f.env, saved?.env), port, auto_start: f.auto_start, wait_for: lines(f.wait_for, saved?.wait_for),
     health: {
@@ -134,6 +140,7 @@ export function readProject(f: ReturnType<typeof projectFields>, saved?: Project
     logs: { discard: f.discard, files: lines(f.files, saved?.logs.files) },
     update: f.up && !watch ? {
       enabled: true, ...syncOption, public: f.public, block: lines(f.block, saved?.update.block),
+      ...(required?.length ? { required_files: required } : {}),
       slots: [integer(f.slot1.trim() || slots[0], 'f-s1', '内部端口 1', 65535), integer(f.slot2.trim() || slots[1], 'f-s2', '内部端口 2', 65535)],
       keep: integer(f.keep, 'f-kp', '保留版本数', 50),
       start_timeout: rolloutSeconds(f.start_timeout, '新版启动时限', 'f-sto'),
@@ -180,6 +187,7 @@ export function errorField(error: Error, project?: Project): string {
     [/^请填写名称/, 'f-name'], [/^请先停止项目，再改为仅监控/, 'f-mode'],
     [/^(找不到)?可执行文件|^同步主程序|^主程序(只能|不能)同步/, 'f-exe'], [/^(找不到)?工作目录/, 'f-dir'],
     [/^端口/, 'f-port'], [/^启动参数/, 'f-args'], [/^环境变量/, 'f-env'], [/^启动前等待/, 'f-wait'],
+    [/^Linux 运行用户/, 'f-user'], [/^Linux 运行组/, 'f-group'], [/^必需文件/, 'f-required'],
     [/^健康检查地址/, 'f-ha'], [/^响应内容规则/, 'f-hb'], [/^停止文件/, 'f-sf'],
     [/^日志文件/, 'f-files'], [/^禁止外部访问的路径/, 'f-bl'], [/^附加参数/, 'f-asv'],
   ]

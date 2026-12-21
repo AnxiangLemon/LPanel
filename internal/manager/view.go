@@ -30,6 +30,7 @@ type View struct {
 	HealthType   string        `json:"health_type"`
 	Health       HealthView    `json:"health"`
 	PID          int           `json:"pid,omitempty"`
+	RunUser      string        `json:"run_user,omitempty"`
 	Exe          string        `json:"exe,omitempty"`
 	Started      int64         `json:"started,omitempty"`
 	CPU          *float64      `json:"cpu"` // null when it cannot be read
@@ -119,6 +120,7 @@ func (u *unit) viewLocked() View {
 	}
 	if p := u.proc; p != nil {
 		v.PID, v.Exe, v.Started = p.PID, p.Exe, ms(p.StartedAt)
+		v.RunUser = p.RunUser()
 		if u.usage.valid {
 			cpu, mem := u.usage.CPU, u.usage.Mem
 			v.CPU, v.Mem = &cpu, &mem

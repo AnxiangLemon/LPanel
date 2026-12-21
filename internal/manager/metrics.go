@@ -72,19 +72,21 @@ type SystemView struct {
 	NetOut    uint64  `json:"net_out"`
 }
 
+func systemUsage(p, s process.Sample) *SystemView {
+	v := SystemView{MemUsed: s.MemUsed, MemTotal: s.MemTotal, DiskUsed: s.DiskUsed, DiskTotal: s.DiskTotal}
+	if d := s.CPUTotal - p.CPUTotal; s.CPUTotal > p.CPUTotal && s.CPUBusy >= p.CPUBusy {
+		v.CPU = round1(float64(s.CPUBusy-p.CPUBusy) / float64(d) * 100)
+	}
+	if sec := s.At.Sub(p.At).Seconds(); sec > 0 && s.NetIn >= p.NetIn && s.NetOut >= p.NetOut {
+		v.NetIn, v.NetOut = uint64(float64(s.NetIn-p.NetIn)/sec), uint64(float64(s.NetOut-p.NetOut)/sec)
+	}
+	return &v
+}
+
 func (m *Manager) sample(now time.Time) {
 	s := process.ReadSample(m.Dir)
 	m.mu.Lock()
-	if p := m.last; !p.At.IsZero() {
-		v := SystemView{MemUsed: s.MemUsed, MemTotal: s.MemTotal, DiskUsed: s.DiskUsed, DiskTotal: s.DiskTotal}
-		if d := s.CPUTotal - p.CPUTotal; s.CPUTotal > p.CPUTotal && s.CPUBusy >= p.CPUBusy {
-			v.CPU = round1(float64(s.CPUBusy-p.CPUBusy) / float64(d) * 100)
-		}
-		if sec := s.At.Sub(p.At).Seconds(); sec > 0 && s.NetIn >= p.NetIn && s.NetOut >= p.NetOut {
-			v.NetIn, v.NetOut = uint64(float64(s.NetIn-p.NetIn)/sec), uint64(float64(s.NetOut-p.NetOut)/sec)
-		}
-		m.system = &v
-	}
+	m.system = systemUsage(m.last, s)
 	m.last = s
 	units := m.units
 	m.mu.Unlock()
@@ -97,19 +99,56 @@ func (m *Manager) sample(now time.Time) {
 	}
 }
 
-func (m *Manager) rotate() {
-	size := int64(m.Panel.Logs.MaxSizeMB) << 20
+// One worker keeps slow disk I/O out of the supervision loop. Wait between
+// completed passes so a slow rotation never queues up another one.
+func (m *Manager) rotateLoop() {
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	warned := false
+	for {
+		select {
+		case <-m.ctx.Done():
+			return
+		case <-timer.C:
+			over := m.rotate()
+			if over && !warned {
+				m.log.Print("当前控制台输出已超过 max_total_mb，保留活动日志，待下次轮转后清理")
+			}
+			warned = over
+			timer.Reset(10 * time.Second)
+		}
+	}
+}
+
+func (m *Manager) rotate() bool {
+	cfg := m.Panel.Logs
+	size := int64(cfg.MaxSizeMB) << 20
+	names := make(map[string]bool)
 	for _, u := range m.all() {
+		if m.ctx.Err() != nil {
+			return false
+		}
 		u.mu.Lock()
 		path := u.consolePath(u.cfg)
 		u.mu.Unlock()
 		if path == "" {
 			continue
 		}
-		if err := logs.Rotate(path, size, m.Panel.Logs.Keep); err != nil {
+		if cfg.MaxTotalMB > 0 {
+			names[filepath.Base(path)] = true
+		}
+		if err := logs.RotateContext(m.ctx, path, size, cfg.Keep); err != nil && m.ctx.Err() == nil {
 			m.log.Printf("轮转 %s 失败：%v", filepath.Base(path), err)
 		}
 	}
+	if len(names) == 0 || m.ctx.Err() != nil {
+		return false
+	}
+	over, err := logs.TrimArchives(m.ctx, filepath.Join(m.Dir, "logs"), names, int64(cfg.MaxTotalMB)<<20)
+	if err != nil && m.ctx.Err() == nil {
+		m.log.Printf("清理控制台日志归档失败：%v", err)
+	}
+	return over
 }
 
 func (u *unit) logSources() []logs.Source {

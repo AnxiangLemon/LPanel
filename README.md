@@ -77,6 +77,10 @@ sudo /opt/lpanel/LPanel service start
 
 The panel listens on `http://127.0.0.1:17880`. To manage it from another computer, set up [remote access](#remote-access) first. The service uses `KillMode=process`, so projects keep running when the panel stops or restarts. The generated systemd service runs as root.
 
+**Optional Linux account per project.** Under **启动设置** (Startup), enter an existing username or UID and optionally a group name or GID. The group defaults to the user's primary group. In `projects.toml`, these are `user` and `group` under `[project.linux]`. Leave both blank to inherit the panel's identity. The panel needs permission to switch accounts. Restart the project to apply a change and check the actual user in the project overview.
+
+When changing UID, LPanel supplies a basic `PATH`, the account's `HOME`, `USER` and `LOGNAME`, and any environment variables set on the project. Add other required variables explicitly. The account needs access to the working directory and its parents, permission to execute the program and read access to its dependencies. Grant write access to the application's data directories separately. LPanel does not change directory ownership.
+
 ## What's in the folder
 
 | Path | Contents |
@@ -90,6 +94,8 @@ The panel listens on `http://127.0.0.1:17880`. To manage it from another compute
 | `bin/` | A separate copy of the gate, so upgrading the panel never finds it in use |
 
 Removing a project keeps its program files, logs and uploaded versions.
+
+Console log rotation runs in the background. To set a combined budget, add `max_total_mb = 512` under the existing `[logs]` section in `config.toml`. The default is `0` (unlimited). Only registered projects with console capture enabled count. The oldest numbered archives go first. Active files, external logs and the panel and gate logs are never removed by this budget. Active files alone may exceed it. Rotation catches up with concurrent writes, but lines written between the last copy and truncation can still be lost. For lossless retention, let the application rotate its own log files and add those files to the project.
 
 ## Management modes
 
@@ -143,9 +149,15 @@ Both kinds of website are checked by requesting `/` and expecting HTTP 200. If t
 
 ### Releasing a version
 
-1. Open the project's **更新** (Update) page and check the server's OS and architecture. Choose a single program file, ZIP archive or 7z archive (up to 2 GB), add an optional note and click **上传** (Upload). A single file takes the registered program name. Use an unencrypted, single-volume archive with the program at its root or in its only top-level folder. The panel prefers the registered filename and can rename a single candidate automatically. If the archive contains multiple candidates, give the main program its registered name before packaging.
+1. Open the project's **更新** (Update) page and check the server's OS and architecture. Choose a single program file, ZIP, 7z, `.tar.gz` or `.tgz` (2 GiB per upload, 4 GiB of extracted files), add an optional note and click **上传** (Upload). A single file takes the registered program name. Use an unencrypted, single-volume archive with the program at its root or in its only top-level folder. The panel prefers the registered filename and can rename a single candidate automatically. If the archive contains multiple candidates, give the main program its registered name before packaging.
 2. When the upload is done, click **切换到这个版本** (Switch to this version) in the version list. Uploading the same file again reuses the existing version. **Uploading alone never switches the running site.**
 3. Follow the switch. To roll back, pick an earlier version and click **回退到这个版本** (Roll back to this version). If the project is stopped, picking a version starts it.
+
+On Linux or in CI, put the program and its assets in `dist/`, then run `tar -czf site.tar.gz -C dist .`. Include regular files and directories only. Links are rejected. Linux preserves execute bits on helper programs. LPanel checks space on the release volume during upload and extraction, when both the archive and the extracted files need space.
+
+Before a switch or rollback, the confirmation shows CPU usage, available memory and free disk space. Resource pressure raises a warning. A full release volume, an incompatible program or failed permission checks block deployment. On Linux the check includes the script interpreter or ELF loader. Startup and readiness checks still determine whether the rest of the runtime works.
+
+Under **平滑更新 → 高级选项 → 必需文件** (Required files), optionally list one path per line relative to the release directory. The equivalent under `[project.update]` is `required_files = ["static/index.html"]`. The list applies to starts, restarts, switches and rollbacks. Check that the current and fallback versions have these files. The first import copies only the main program. For multi-file releases, upload the complete archive and select it before starting.
 
 ### What happens during a switch
 
@@ -326,6 +338,8 @@ go test ./...
 ```
 
 ## Test results
+
+On 2026-12-21, Windows x64 and WSL2 Ubuntu 24.04 x64 were used to verify TAR.GZ/TGZ uploads, release preflight checks and console log rotation. Ubuntu tests also covered switching and rolling back under an unprivileged account, keeping the old process on a failed permission check and adopting the original PID after a panel restart. Linux ARM64 was cross-compiled only.
 
 On 2026-12-18, Windows x64 and WSL2 Ubuntu 24.04 x64 were used to verify website releases, refusal to switch on a 503 home page, downloads kept alive during rollback, version protection and platform checks. Windows also passed the Go race detector. Linux ARM64 was only cross-compiled.
 

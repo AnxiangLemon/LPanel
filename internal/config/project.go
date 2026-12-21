@@ -6,10 +6,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -41,6 +43,12 @@ type Project struct {
 	Stop        Stop              `toml:"stop,omitempty" json:"stop"`
 	Logs        ProjectLogs       `toml:"logs,omitempty" json:"logs"`
 	Update      Update            `toml:"update,omitempty" json:"update"`
+	Linux       Linux             `toml:"linux,omitempty" json:"linux,omitzero"`
+}
+
+type Linux struct {
+	User  string `toml:"user,omitempty" json:"user,omitempty"`
+	Group string `toml:"group,omitempty" json:"group,omitempty"`
 }
 
 type Health struct {
@@ -65,14 +73,15 @@ type ProjectLogs struct {
 }
 
 type Update struct {
-	Enabled      bool     `toml:"enabled,omitempty" json:"enabled"`
-	SyncExe      bool     `toml:"sync_exe,omitempty" json:"sync_exe,omitempty"` // mirror the serving program to the original path
-	Slots        []int    `toml:"slots,omitempty" json:"slots"`
-	Public       bool     `toml:"public,omitempty" json:"public"`
-	Block        []string `toml:"block,omitempty" json:"block"`
-	Keep         int      `toml:"keep,omitempty" json:"keep"`
-	StartTimeout int      `toml:"start_timeout,omitempty" json:"start_timeout"`
-	DrainTimeout int      `toml:"drain_timeout,omitempty" json:"drain_timeout"`
+	Enabled       bool     `toml:"enabled,omitempty" json:"enabled"`
+	SyncExe       bool     `toml:"sync_exe,omitempty" json:"sync_exe,omitempty"` // mirror the serving program to the original path
+	Slots         []int    `toml:"slots,omitempty" json:"slots"`
+	Public        bool     `toml:"public,omitempty" json:"public"`
+	Block         []string `toml:"block,omitempty" json:"block"`
+	RequiredFiles []string `toml:"required_files,omitempty" json:"required_files,omitempty"`
+	Keep          int      `toml:"keep,omitempty" json:"keep"`
+	StartTimeout  int      `toml:"start_timeout,omitempty" json:"start_timeout"`
+	DrainTimeout  int      `toml:"drain_timeout,omitempty" json:"drain_timeout"`
 }
 
 // Listen is the fixed address clients use when the gate fronts the project.
@@ -120,6 +129,11 @@ func (p *Project) Normalize() {
 	}
 	p.WaitFor, p.Logs.Files = compact(p.WaitFor), compact(p.Logs.Files)
 	p.Update.Block = compact(p.Update.Block)
+	p.Update.RequiredFiles = compact(p.Update.RequiredFiles)
+	for i, path := range p.Update.RequiredFiles {
+		p.Update.RequiredFiles[i] = strings.ReplaceAll(path, `\`, "/")
+	}
+	p.Linux.User, p.Linux.Group = strings.TrimSpace(p.Linux.User), strings.TrimSpace(p.Linux.Group)
 	if len(p.Args) == 0 {
 		p.Args = nil
 	}
@@ -143,6 +157,7 @@ func (p *Project) Normalize() {
 		// A watched program is never started, so launch settings have no meaning.
 		p.Exe, p.Workdir, p.Args, p.ArgsIfSaved, p.Env, p.WaitFor = "", "", nil, nil, nil, nil
 		p.AutoStart, p.Stop, p.Update, p.Logs.Discard = false, Stop{}, Update{}, false
+		p.Linux = Linux{}
 		return
 	}
 	if p.Stop.Method == "" {
@@ -211,6 +226,18 @@ func (p *Project) validateLaunch() error {
 	if !filepath.IsAbs(p.Workdir) {
 		return errors.New("工作目录请填写完整路径")
 	}
+	if p.Linux != (Linux{}) {
+		switch {
+		case runtime.GOOS != "linux":
+			return errors.New("Linux 运行用户和运行组仅适用于 Linux 服务器")
+		case p.Linux.User == "":
+			return errors.New("Linux 运行组需要同时指定运行用户")
+		case strings.ContainsAny(p.Linux.User, ":/\x00\r\n"):
+			return errors.New("Linux 运行用户无效")
+		case strings.ContainsAny(p.Linux.Group, ":/\x00\r\n"):
+			return errors.New("Linux 运行组无效")
+		}
+	}
 	for _, a := range p.Args {
 		if err := checkVars("启动参数", a, startVars); err != nil {
 			return err
@@ -253,6 +280,15 @@ func (p *Project) validateLaunch() error {
 		return nil
 	}
 	u := p.Update
+	if len(u.RequiredFiles) > 64 {
+		return errors.New("必需文件最多可填写 64 个")
+	}
+	for _, path := range u.RequiredFiles {
+		if path == "." || !fs.ValidPath(path) || !filepath.IsLocal(path) ||
+			strings.ContainsAny(path, ":\x00") || strings.Contains(path, "{{") {
+			return fmt.Errorf("必需文件请填写版本目录内的相对路径，不能包含占位符或 ..：%s", path)
+		}
+	}
 	switch {
 	case p.Port == 0:
 		return errors.New("启用平滑更新时请填写对外端口")

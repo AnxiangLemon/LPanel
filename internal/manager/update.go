@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"reflect"
 	"time"
 
 	"lpanel/internal/config"
@@ -59,14 +61,14 @@ func (u *unit) step(n int) {
 
 // deploy moves traffic to another version, or back to an earlier one.
 func (u *unit) deploy(who store.Actor, rid string) error {
-	rel, err := u.release(rid)
+	cfg, rel, _, err := u.checkDeployment(rid)
 	if err != nil {
 		return err
 	}
 	u.mu.Lock()
-	if !u.cfg.Update.Enabled {
+	if !reflect.DeepEqual(cfg, u.cfg) {
 		u.mu.Unlock()
-		return errors.New("这个项目没有启用平滑更新")
+		return errors.New("项目设置已变化，请重新核对后再发布")
 	}
 	if u.phase == Unknown {
 		defer u.mu.Unlock()
@@ -80,12 +82,11 @@ func (u *unit) deploy(who store.Actor, rid string) error {
 		u.mu.Unlock()
 		return errors.New("还有一个版本正在退出，请等它退出后再更新")
 	}
-	// Check the file before changing any state, including a stopped site's
-	// selected release. Older versions may be from another system.
-	rel.Platform, err = inspectProgram(u.exeIn(u.cfg, rid))
-	if err != nil {
+	// Deletion and pruning use this same lock. Neither may remove the
+	// candidate between the last check and selecting it for launch.
+	if _, err := os.Stat(u.exeIn(cfg, rid)); err != nil {
 		u.mu.Unlock()
-		return err
+		return errors.New("版本文件已变化，请重新上传或选择其他版本")
 	}
 	name := "更新到 " + rel.Label
 	if rid == u.st.Previous || !rel.Deployed.IsZero() {
@@ -479,6 +480,7 @@ func (u *unit) resumeUpdate(p *process.Proc, next *instance) {
 	t := u.newTask("继续更新到 "+rel.Label, store.System)
 	u.update = &UpdateView{Release: rel.ID, Label: rel.Label, Steps: updateSteps, Step: stepSwitch, Status: "running", Began: time.Now().UnixMilli()}
 	cfg := u.cfg
+	cfg.Linux = next.Linux
 	go func() {
 		mark, err := verify(context.Background(), &cfg, p, next, u.savedMark())
 		if err == nil {

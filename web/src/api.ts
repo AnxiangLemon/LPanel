@@ -8,7 +8,7 @@ export interface UpdateView { release: string; label: string; from: string; step
 export interface View {
   id: string; name: string; mode: 'guard' | 'manual' | 'watch'; port: number
   phase: string; reason?: string; retry_at?: number; failures: number; port_conflict?: boolean; conflict?: PortConflict; waiting_child?: boolean
-  health_type: string; health: Health; pid?: number; exe?: string; started?: number
+  health_type: string; health: Health; pid?: number; exe?: string; run_user?: string; started?: number
   cpu: number | null; mem: number | null; task?: Task; overdue?: boolean; pending?: boolean
   auto_start: boolean; updates: boolean; routed?: boolean; slots?: Slot[]
   release?: string; releases_rev?: number; label?: string; saved?: string; mark_cleared?: boolean; update?: UpdateView
@@ -24,10 +24,11 @@ export interface Point { t: number; cpu: number; mem: number }
 export interface Source { name: string; size: number; time: number }
 export interface Chunk { lines: string[] | null; start: number; end: number; reset?: boolean }
 export interface Release { id: string; label: string; file: string; platform?: string; sha256: string; size: number; created: string; deployed?: string; state?: string; reused?: boolean }
+export interface Preflight { summary: string; warnings: string[] | null }
 export interface Entry { time: string; user: string; ip: string; project?: string; action: string; ok: boolean; detail?: string }
 export interface Settings {
   listen: string; allow_remote_changes: boolean; allow_ips: string[] | null; session_hours: number; https: boolean
-  log_size_mb: number; log_keep: number; dir: string; version: string; service: boolean
+  log_size_mb: number; log_keep: number; log_total_mb?: number; dir: string; version: string; service: boolean
 }
 export interface Project {
   id: string; name: string; mode: string; exe: string; workdir: string; args: string[] | null; args_if_saved: string[] | null
@@ -35,7 +36,8 @@ export interface Project {
   health: { type: string; addr: string; path: string; status: number; body: string; interval: number; timeout: number }
   stop: { method: string; file: string; timeout: number }
   logs: { discard: boolean; files: string[] | null }
-  update: { enabled: boolean; sync_exe?: boolean; slots: number[] | null; public: boolean; block: string[] | null; keep: number; start_timeout: number; drain_timeout: number }
+  linux?: { user?: string; group?: string }
+  update: { enabled: boolean; sync_exe?: boolean; required_files?: string[]; slots: number[] | null; public: boolean; block: string[] | null; keep: number; start_timeout: number; drain_timeout: number }
 }
 
 export class ApiError extends Error {

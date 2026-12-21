@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,15 +51,16 @@ const (
 // instance is one run of a managed program, as remembered on disk.
 type instance struct {
 	process.Identity
-	Port        int    `json:"port"`
-	Slot        int    `json:"slot"` // -1 when the program owns its public port
-	DeployID    string `json:"deploy_id"`
-	Release     string `json:"release,omitempty"`
-	Selected    bool   `json:"selected,omitempty"`     // explicit deployment while the site was stopped
-	MarkCleared bool   `json:"mark_cleared,omitempty"` // never learn the data mark again from this run
-	Dir         string `json:"dir"`
-	StopMethod  string `json:"stop_method"`
-	StopFile    string `json:"stop_file,omitempty"`
+	Port        int          `json:"port"`
+	Slot        int          `json:"slot"` // -1 when the program owns its public port
+	DeployID    string       `json:"deploy_id"`
+	Release     string       `json:"release,omitempty"`
+	Selected    bool         `json:"selected,omitempty"`     // explicit deployment while the site was stopped
+	MarkCleared bool         `json:"mark_cleared,omitempty"` // never learn the data mark again from this run
+	Dir         string       `json:"dir"`
+	StopMethod  string       `json:"stop_method"`
+	StopFile    string       `json:"stop_file,omitempty"`
+	Linux       config.Linux `json:"linux,omitzero"` // account selected at launch, not a pending edit
 }
 
 func (i *instance) target() string { return "127.0.0.1:" + strconv.Itoa(i.Port) }
@@ -543,6 +545,24 @@ func (u *unit) restart(who store.Actor) error {
 	if u.awaitingChild() {
 		return errChildPending
 	}
+	if p := u.proc; p != nil && !p.Exited() && (runtime.GOOS == "linux" || u.cfg.Update.Enabled && len(u.cfg.Update.RequiredFiles) > 0) {
+		if err := u.canBegin(); err != nil {
+			return err
+		}
+		// Check the replacement before disabling traffic or signalling the
+		// live process. Account and file lookups can block, so recheck state.
+		cfg, rid, desired := u.cfg, u.st.Release, u.st.Desired
+		u.mu.Unlock()
+		err := u.checkRestart(cfg, rid)
+		u.mu.Lock()
+		if err != nil {
+			return fmt.Errorf("重启前检查未通过：%w", err)
+		}
+		if u.proc != p || p.Exited() || u.st.Release != rid || u.st.Desired != desired ||
+			u.phase == Unknown || u.m.ctx.Err() != nil || !reflect.DeepEqual(u.cfg, cfg) {
+			return errors.New("项目设置或运行状态已变化，请重新确认后再重启")
+		}
+	}
 	t, err := u.begin("重启", who)
 	if err != nil {
 		return err
@@ -784,6 +804,7 @@ func (u *unit) resume(routes map[string]string) {
 		switch {
 		case err == nil:
 			u.proc, u.phase = p, Running
+			u.run.Linux = c.Linux
 			if u.st.Desired == wantStopped {
 				u.overdue, u.reason = true, "上次停止后进程仍在运行"
 			}
@@ -928,11 +949,12 @@ func (u *unit) configure(p config.Project, persist func() error) error {
 	if u.proc == nil || p.Mode == config.Watch {
 		u.run = p
 	} else if u.run.Update.Enabled && p.Update.Enabled {
-		// These timers belong to the panel. The running program needs no
+		// These checks and timers belong to the panel. The running program needs no
 		// restart, and a drain already in progress uses its own snapshot.
 		u.run.Update.StartTimeout = p.Update.StartTimeout
 		u.run.Update.DrainTimeout = p.Update.DrainTimeout
 		u.run.Update.SyncExe = p.Update.SyncExe
+		u.run.Update.RequiredFiles = p.Update.RequiredFiles
 	}
 	u.nextCheck, u.nextFind = time.Time{}, time.Time{}
 	return nil

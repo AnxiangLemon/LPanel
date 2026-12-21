@@ -82,6 +82,50 @@ func header(k, v string) func(*http.Request) {
 
 const pw = "a long password"
 
+func TestReleasePreflight(t *testing.T) {
+	e := setup(t)
+	if code, _ := e.call("GET", "/api/projects/site/releases/unknown/preflight", nil); code != 401 {
+		t.Fatalf("preflight without a session: %d", code)
+	}
+	if code, v := e.call("POST", "/api/setup", map[string]string{"password": pw}); code != 200 {
+		t.Fatal(code, v)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := map[string]any{
+		"name": "site", "exe": exe, "mode": "manual", "port": 8080, "args": []string{"--port={{port}}"},
+		"update": map[string]any{"enabled": true, "slots": []int{8081, 8082}},
+	}
+	if code, v := e.call("POST", "/api/projects", p); code != 200 {
+		t.Fatal(code, v)
+	}
+	f, err := os.Open(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const path = "/api/projects/site/releases"
+	code, v := e.call("POST", path+"?name=app", nil, func(r *http.Request) {
+		r.Body, r.ContentLength = f, st.Size()
+	})
+	if code != 200 || v["id"] == nil {
+		t.Fatal(code, v)
+	}
+	check := path + "/" + v["id"].(string) + "/preflight"
+	// Viewing the preview has the same permissions as deploying an existing
+	// release and must not require permission to upload another file.
+	code, v = e.call("GET", check, nil, header("Host", "server.example"))
+	if code != 200 || v["warnings"] == nil || !strings.Contains(v["summary"].(string), "可用内存") {
+		t.Fatal(code, v)
+	}
+}
+
 func TestAccess(t *testing.T) {
 	e := setup(t)
 	p := map[string]string{"password": pw}

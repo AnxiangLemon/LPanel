@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
 import { call, get, type Project, type View } from '../api'
-import { confirm, go, guardLeave, route, say } from '../state'
+import { confirm, go, guardLeave, route, say, session } from '../state'
 import { projectControls } from '../projectControls'
 import * as A from '../actions'
 import { errorField, preset, projectFields, projectForSave, shouldConfirmExeSync, suggestedSlots } from '../projectForm'
@@ -333,6 +333,14 @@ const vars = '{{port}} {{deploy_id}} {{slot}} {{release_dir}}'
     <details v-if="!watchOnly" ref="startup" class="card" style="margin-top:16px" :open="!website">
       <summary><b>启动设置</b><em>Launch</em><small>工作目录、启动参数和环境变量</small></summary>
       <div class="field"><label for="f-dir">工作目录</label><input id="f-dir" v-model="f.workdir" class="mono" :placeholder="defaultWorkdir ? `留空默认使用 ${defaultWorkdir}` : '留空使用程序所在的目录'"></div>
+      <div v-if="session?.platform?.startsWith('linux/')" class="field">
+        <label for="f-user">运行用户 / 组</label>
+        <div class="row">
+          <input id="f-user" v-model="f.user" class="mono" placeholder="用户名或 UID" aria-label="运行用户" aria-describedby="user-hint" autocomplete="off">
+          <input id="f-group" v-model="f.group" class="mono" placeholder="组名或 GID" aria-label="运行组" aria-describedby="user-hint" autocomplete="off">
+        </div>
+        <small id="user-hint">留空沿用面板账号。可指定服务器上已有的用户，默认使用该用户的主组。</small>
+      </div>
       <div class="field"><label for="f-args">启动参数</label><textarea id="f-args" v-model="f.args" rows="3" placeholder="每行写一个参数（参数名和值分两行，或写成 --key=value）"></textarea><small>逐项传入，不会按空格拆分。可用占位符 {{ vars }}</small></div>
       <div class="field"><label for="f-env">环境变量</label><textarea id="f-env" v-model="f.env" rows="3" placeholder="NAME=VALUE，每行一个"></textarea><small v-if="f.up">例如 <span v-pre>APP_PORT={{port}}</span>，变量名以程序说明为准。</small></div>
       <div class="field"><label for="f-wait">启动前等待</label><textarea id="f-wait" v-model="f.wait_for" rows="2" placeholder="127.0.0.1:6379"></textarea><small>这些地址能连通后才启动，每行一个。适合依赖 Redis、数据库的程序</small></div>
@@ -393,6 +401,11 @@ const vars = '{{port}} {{deploy_id}} {{slot}} {{release_dir}}'
           <summary>高级选项<small>一般不用改</small></summary>
           <div class="field"><label for="f-s1">内部端口</label><div class="row"><input id="f-s1" v-model="f.slot1" inputmode="numeric" :placeholder="autoSlots[0] || '8081'" aria-label="内部端口 1"><input id="f-s2" v-model="f.slot2" inputmode="numeric" :placeholder="autoSlots[1] || '8082'" aria-label="内部端口 2"></div><small>留空会建议两个相邻的端口。请确保其他程序没有使用它们。</small></div>
           <div class="field"><label for="f-kp">保留版本数</label><input id="f-kp" v-model="f.keep" inputmode="numeric"><small>可以回退到的旧版本数量</small></div>
+          <div class="field">
+            <label for="f-required">必需文件</label>
+            <textarea id="f-required" v-model="f.required_files" rows="2" placeholder="static/index.html&#10;templates/main.html" aria-describedby="required-hint"></textarea>
+            <small id="required-hint">可选。每行填写一个相对于版本目录的文件路径，最多 64 个。启动、重启、切换和回退都会检查，请确认当前版和回退版本都包含这些文件。</small>
+          </div>
           <div class="field"><label for="f-sto">新版启动时限（秒）</label><input id="f-sto" v-model="f.start_timeout" inputmode="numeric" required><small>默认 60 秒。到时仍未通过检查，就保留当前版本。可填 1 到 3600。</small></div>
           <div class="field"><label for="f-bl">不对外的路径</label><textarea id="f-bl" v-model="f.block" rows="2" placeholder="/_lpanel"></textarea><small>以这些开头的路径外部访问会被拒绝，只有面板能访问，每行一个</small></div>
           <div class="field"><label for="f-asv">有数据标识时追加的参数</label><textarea id="f-asv" v-model="f.args_if_saved" rows="2" placeholder="-deploy-db&#10;{{saved}}"></textarea><small>配合健康检查的“数据标识”使用，防止新版连错数据库。不清楚可以留空</small></div>

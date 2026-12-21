@@ -31,10 +31,13 @@ var (
 )
 
 type Spec struct {
-	Exe, Dir string
-	Args     []string
-	Env      []string // added to the panel's own environment
-	Log      string   // empty discards output
+	Exe, Dir    string
+	User, Group string   // optional Linux account, empty inherits the panel's identity
+	Interpreter string   // optional Linux script interpreter or ELF loader
+	ReadFiles   []string // files that must be readable under that identity
+	Args        []string
+	Env         []string // overrides the inherited or target user's environment
+	Log         string   // empty discards output
 }
 
 // Proc is a running program, started here or adopted after a panel restart.
@@ -68,10 +71,28 @@ func (p *Proc) ExitText() string {
 	return "退出代码 " + strconv.Itoa(p.code)
 }
 
-func Start(s Spec) (*Proc, error) {
+func (s Spec) command() (*exec.Cmd, error) {
 	cmd := exec.Command(s.Exe, s.Args...)
 	cmd.Dir = s.Dir
-	cmd.Env = append(os.Environ(), s.Env...)
+	cmd.Env = os.Environ()
+	if err := s.prepare(cmd); err != nil {
+		return nil, err
+	}
+	cmd.Env = append(cmd.Env, s.Env...)
+	return cmd, nil
+}
+
+// CheckAccess checks launch permissions without running the project.
+func (s Spec) CheckAccess() error {
+	_, err := s.command()
+	return err
+}
+
+func Start(s Spec) (*Proc, error) {
+	cmd, err := s.command()
+	if err != nil {
+		return nil, err
+	}
 	if s.Log != "" {
 		// Append mode matters: the panel truncates this file to rotate it, and a
 		// plain handle would keep its old offset and leave a hole of zero bytes.

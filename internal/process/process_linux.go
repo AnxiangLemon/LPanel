@@ -13,13 +13,17 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
 
-type sysProc struct{ session int }
+type sysProc struct {
+	session int
+	account atomic.Pointer[procAccount]
+}
 
 const runEnv = "LPANEL_RUN_ID="
 
@@ -33,7 +37,6 @@ const clockTick = 100 // USER_HZ, fixed on every architecture Go supports
 func start(cmd *exec.Cmd) (*Proc, error) {
 	runID := rand.Text()
 	cmd.Env = append(cmd.Env, runEnv+runID)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
@@ -158,12 +161,14 @@ func read(pid int) (*Proc, error) {
 	}
 	boot, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
 	up := uptime()
-	return &Proc{
+	p := &Proc{
 		Identity:  Identity{PID: pid, Start: st.start, Boot: strings.TrimSpace(string(boot)), Exe: exeOf(pid)},
 		StartedAt: time.Now().Add(-up + time.Duration(st.start)*time.Second/clockTick),
 		done:      make(chan struct{}),
 		sys:       sysProc{session: st.session},
-	}, nil
+	}
+	p.refreshUser()
+	return p, nil
 }
 
 type procStat struct {
@@ -268,6 +273,7 @@ func (p *Proc) Usage() (time.Duration, uint64, bool) {
 	if err != nil || st.start != p.Start {
 		return 0, 0, false
 	}
+	p.refreshUser()
 	return time.Duration(st.cpu) * time.Second / clockTick, st.rss, true
 }
 

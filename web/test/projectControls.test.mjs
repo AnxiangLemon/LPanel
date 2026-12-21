@@ -1,10 +1,33 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { canSyncCurrent, killTarget, portConfirmation, portResolution, projectControls, samePortTarget, stillConfirmed, stopConfirmation } from '../src/projectControls.ts'
+import { canSyncCurrent, deployMessage, killTarget, portConfirmation, portResolution, projectControls, sameDeployment, samePortTarget, stillConfirmed, stopConfirmation } from '../src/projectControls.ts'
 import { needsAttention, projectProblem, status } from '../src/fmt.ts'
 
 const retry = { mode: 'guard', phase: 'backoff', failures: 5, retry_at: 13000, reason: '端口 9337 已被其他程序占用，进程号 9792', health: {} }
 const running = { mode: 'guard', phase: 'running', pid: 42, started: 1000, health: {} }
+
+test('a deployment check and its confirmation apply to the same project and process only', () => {
+  const v = { ...running, id: 'site', updates: true, release: 'r1', releases_rev: 2 }
+  assert.equal(sameDeployment({ ...v, cpu: 15 }, v), true)
+  for (const change of [
+    { id: 'other' }, { updates: false }, { release: 'r2' }, { releases_rev: 3 }, { pid: 43 },
+    { started: 2000 }, { phase: 'stopping' }, { port: 9090 }, { pending: true }, { exe_sync: { status: 'pending' } },
+  ]) assert.equal(sameDeployment({ ...v, ...change }, v), false, JSON.stringify(change))
+  const stopped = { ...v, phase: 'stopped', pid: undefined, started: undefined }
+  assert.equal(sameDeployment(stopped, stopped), true)
+  assert.equal(sameDeployment(v, stopped), false)
+})
+
+test('deployment message keeps switch and rollback details alongside preflight results', () => {
+  const empty = { summary: '', warnings: null }
+  assert.equal(deployMessage({}, false, empty), '项目没有运行，会直接用这个版本启动。')
+  const check = { summary: 'CPU 80%', warnings: ['内存偏低', '磁盘偏低'] }
+  const msg = deployMessage({ ...running, exe_sync: {} }, true, check)
+  assert.match(msg, /CPU 80%\n• 内存偏低\n• 磁盘偏低\n\n/)
+  assert.match(msg, /WebSocket/)
+  assert.match(msg, /数据库/)
+  assert.match(msg, /主程序同步/)
+})
 
 test('manual sync requires permission and the exact serving version and process confirmed', () => {
   const v = { ...running, id: 'site', updates: true, routed: true, release: 'r1', label: 'v1', exe_sync: { status: 'pending', can_sync: true } }
