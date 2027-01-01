@@ -310,17 +310,26 @@ func closeChildren(children []childProcess) {
 	}
 }
 
-// HasLiveChildren is a hint to delay a restart while a child starts up.
+// LiveChildren is a hint to delay a restart while a child starts up.
 // Only ListenerChild identifies a process the panel can take over.
-func (p *Proc) HasLiveChildren() bool {
+func (p *Proc) LiveChildren() []Identity {
 	children, _ := p.descendants()
 	defer closeChildren(children)
+	var live []Identity
+	system, _ := windows.GetSystemDirectory()
 	for _, child := range children {
 		if ev, _ := windows.WaitForSingleObject(child.h, 0); ev == uint32(windows.WAIT_TIMEOUT) {
-			return true
+			// Windows can leave the console host alive briefly after the
+			// last application exits. It cannot become the app's listener.
+			if system != "" && strings.EqualFold(image(child.h), filepath.Join(system, "conhost.exe")) {
+				continue
+			}
+			if started, _, ok := times(child.h); ok {
+				live = append(live, Identity{PID: child.pid, Start: started})
+			}
 		}
 	}
-	return false
+	return live
 }
 
 func (p *Proc) openChild(pid int) *Proc {

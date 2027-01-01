@@ -8,12 +8,6 @@ class FieldError extends Error {
   }
 }
 
-// These are form presets only. Loading a saved project never applies one.
-export function preset(scene: string) {
-  const website = scene === 'web' || scene === 'rollout'
-  return { mode: scene === 'watch' ? 'watch' : 'guard', htype: website ? 'http' : '', up: scene === 'rollout' }
-}
-
 export function suggestedSlots(port: number) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) return ['', '']
   const first = port > 65533 ? port - 2 : port + 1
@@ -41,7 +35,7 @@ export function withWebsitePort(method: PortMethod, args: Project['args'], env: 
     throw new FieldError(fixedArg ? 'f-args' : 'f-env', '启动设置中已有固定端口。请将原端口号换成 {{port}}，避免给程序指定两个端口。')
   }
   if (method !== 'arg' && method !== 'env') {
-    throw new FieldError(method === 'custom' ? 'f-args' : 'port-arg', '请在“程序端口”中选择网站支持的设置方式，或在启动参数、环境变量中填写 {{port}}。')
+    throw new FieldError(method === 'custom' ? 'f-args' : 'port-arg', '请在“程序端口”中选择程序支持的设置方式，或在启动参数、环境变量中填写 {{port}}。')
   }
   return method === 'arg'
     ? { args: [...(args || []), '--port={{port}}'], env }
@@ -70,7 +64,7 @@ export function projectFields(p?: Project) {
 }
 
 export function shouldConfirmExeSync(p: Project, saved?: Project): boolean {
-  return p.update.enabled && !!p.update.sync_exe && (!saved?.update.enabled || !saved.update.sync_exe || saved.exe !== p.exe)
+  return p.update.enabled && !!p.update.sync_exe && (!saved?.update?.enabled || !saved.update.sync_exe || saved.exe !== p.exe)
 }
 
 // A textarea cannot distinguish an empty argument or embedded newline from
@@ -104,16 +98,37 @@ function integer(text: string, field: string, name: string, max?: number) {
   return n
 }
 
+function readUpdate(f: ReturnType<typeof projectFields>, port: number, saved?: Project['update']): Project['update'] {
+  const watching = f.mode === 'watch'
+  const sync = !watching && f.up && f.sync_exe
+  const update: Project['update'] = {
+    public: false, block: null, slots: null, keep: 0, start_timeout: 0, drain_timeout: 0,
+    ...saved, enabled: !watching && f.up,
+    ...(sync || saved?.sync_exe !== undefined ? { sync_exe: sync } : {}),
+  }
+  if (watching) return update
+  // Older projects use zero to request the server default. Preserve that
+  // choice when the user only edits unrelated settings.
+  if (saved?.keep !== 0 || f.keep !== '3') update.keep = integer(f.keep, 'f-kp', '保留版本数', 50)
+  if (saved?.start_timeout !== 0 || f.start_timeout !== '60') update.start_timeout = rolloutSeconds(f.start_timeout, '新版启动时限', 'f-sto')
+  const required = lines(f.required_files, saved?.required_files)
+  if (required?.length) update.required_files = required
+  else delete update.required_files
+  if (!f.up) return update
+  const slots = suggestedSlots(port)
+  return {
+    ...update, public: f.public, block: lines(f.block, saved?.block),
+    slots: [integer(f.slot1.trim() || slots[0], 'f-s1', '内部端口 1', 65535), integer(f.slot2.trim() || slots[1], 'f-s2', '内部端口 2', 65535)],
+    drain_timeout: rolloutSeconds(f.drain_timeout, '等待请求完成的时间', 'f-drain'),
+  }
+}
+
 export function readProject(f: ReturnType<typeof projectFields>, saved?: Project): Project {
   const watch = f.mode === 'watch'
-  const sync = f.up && !watch && f.sync_exe
-  const syncOption = sync || saved?.update.sync_exe !== undefined ? { sync_exe: sync } : {}
   const user = f.user.trim(), group = f.group.trim()
   if (!watch && group && !user) throw new FieldError('f-user', '指定运行组时，请同时填写运行用户。')
   const linux = group ? { user, group } : { user }
-  const required = lines(f.required_files, saved?.update.required_files)
   const port = integer(f.port, 'f-port', '端口', 65535)
-  const slots = suggestedSlots(port)
   const http = f.htype === 'http'
   const h = saved?.health
   // Older projects may expect a nonstandard HTTP status. Only validate a new setting.
@@ -138,15 +153,7 @@ export function readProject(f: ReturnType<typeof projectFields>, saved?: Project
     stop: watch ? { method: '', file: '', timeout: 0 }
       : { method: f.stop_method, file: f.stop_file, timeout: integer(f.stop_timeout, 'f-st', '等待退出时间', 3600) },
     logs: { discard: f.discard, files: lines(f.files, saved?.logs.files) },
-    update: f.up && !watch ? {
-      enabled: true, ...syncOption, public: f.public, block: lines(f.block, saved?.update.block),
-      ...(required?.length ? { required_files: required } : {}),
-      slots: [integer(f.slot1.trim() || slots[0], 'f-s1', '内部端口 1', 65535), integer(f.slot2.trim() || slots[1], 'f-s2', '内部端口 2', 65535)],
-      keep: integer(f.keep, 'f-kp', '保留版本数', 50),
-      start_timeout: rolloutSeconds(f.start_timeout, '新版启动时限', 'f-sto'),
-      drain_timeout: rolloutSeconds(f.drain_timeout, '等待请求完成的时间', 'f-drain'),
-    } : saved ? { ...saved.update, enabled: false, ...syncOption }
-      : { enabled: false, public: false, block: null, slots: null, keep: 0, start_timeout: 0, drain_timeout: 0 },
+    update: readUpdate(f, port, saved?.update),
   }
 }
 

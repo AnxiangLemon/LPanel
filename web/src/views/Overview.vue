@@ -78,6 +78,7 @@ const health = computed(() => {
         <dd class="mono"><span>{{ v.port || '—' }}</span><CopyButton v-if="v.port" :text="String(v.port)" label="复制端口" /></dd>
         <dt>已运行</dt><dd>{{ v.started ? since(v.started, now) : '未运行' }}</dd>
         <dt>管理方式</dt><dd>{{ modeName[v.mode] }}{{ v.mode === 'guard' ? '：意外退出后自动重启' : v.mode === 'manual' ? '：退出后不自动重启' : '' }}</dd>
+        <template v-if="v.mode !== 'watch'"><dt>更新方式</dt><dd>{{ v.updates ? '平滑更新' : '重启更新' }}</dd></template>
         <dt>健康检查</dt><dd><span class="st" :class="health.tone" style="font-weight:500">{{ health.text }}</span></dd>
         <template v-if="v.failures"><dt>连续失败</dt><dd>{{ v.failures }} 次</dd></template>
         <template v-if="v.reason && v.phase === 'stopped'"><dt>原因</dt><dd>{{ v.reason }}</dd></template>

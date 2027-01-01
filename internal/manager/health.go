@@ -105,11 +105,16 @@ var errMark = errors.New("新旧两版的标识不一致，可能连接了不同
 // verify checks that inst itself answers, not some other program on its port,
 // and that it works on the same data as before.
 func verify(ctx context.Context, cfg *config.Project, p *process.Proc, inst *instance, saved string) (string, error) {
+	if inst.Slot < 0 && cfg.Health.Type == "" {
+		// Direct workers can have neither a listening port nor an HTTP server.
+		// ready also watches p.Done between consecutive checks.
+		return "", nil
+	}
 	mark, err := probe(ctx, cfg, inst.vars())
 	if err != nil {
 		return "", err
 	}
-	if !process.Owns(p.PID, inst.Port) {
+	if inst.Port > 0 && !process.Owns(p.PID, inst.Port) {
 		return "", fmt.Errorf("端口 %d 由其他程序监听", inst.Port)
 	}
 	if saved != "" && mark != saved {
@@ -148,7 +153,7 @@ func (u *unit) tick(now time.Time) {
 	if !watch && u.proc != nil && u.failures > 0 && time.Since(u.proc.StartedAt) > stableAfter {
 		u.failures = 0
 	}
-	if u.checking || now.Before(u.nextCheck) {
+	if u.st.Restarting != nil || u.checking || now.Before(u.nextCheck) {
 		return
 	}
 	if watch {
@@ -179,7 +184,7 @@ func (u *unit) check(p *process.Proc, inst *instance, cfg config.Project, saved 
 	}
 	u.mu.Lock()
 	u.checking = false
-	if u.proc != p || p.Exited() || saved != u.st.Saved {
+	if u.proc != p || p.Exited() || saved != u.st.Saved || u.st.Restarting != nil {
 		u.mu.Unlock()
 		return
 	}

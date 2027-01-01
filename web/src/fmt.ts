@@ -45,9 +45,12 @@ type Tone = 'ok' | 'bad' | 'warn' | 'off'
 
 // status is what the badge shows. Health failures only mark a project.
 export function status(v: View): { text: string; tone: Tone; busy?: boolean } {
+  if (v.update?.status === 'running' && v.update.message) {
+    return { text: v.phase === 'stopping' ? '正在停止' : '正在回退', tone: 'warn', busy: true }
+  }
   if (v.waiting_child) return { text: '等待子进程', tone: 'warn', busy: true }
   if (v.overdue) return { text: '未能停止', tone: 'bad' }
-  if (v.task && v.task.name.startsWith('更新')) return { text: '正在更新', tone: 'warn', busy: true }
+  if (v.update?.status === 'running' || v.task?.name.startsWith('更新')) return { text: '正在更新', tone: 'warn', busy: true }
   switch (v.phase) {
     case 'running':
       if (v.health.status === 'bad') return { text: '检查未通过', tone: 'warn' }
@@ -66,6 +69,7 @@ export function status(v: View): { text: string; tone: Tone; busy?: boolean } {
 }
 
 export function projectProblem(v: View, now: number): string {
+  if (v.update?.status === 'running' && v.update.message) return v.update.message
   if (v.phase === 'resolving') return '正在等待占用进程退出，端口释放后将自动启动项目。'
   if (v.waiting_child) return '启动器已退出，正在确认子进程是否监听项目端口，最多等待 10 秒。'
   if (v.overdue) return `${v.reason || '程序仍在运行'}。可以再次停止，或强制结束。`
@@ -84,6 +88,7 @@ export function projectProblem(v: View, now: number): string {
 }
 
 export function needsAttention(v: View): boolean {
+  if (v.update?.status === 'running' && v.task?.can_kill) return true
   return status(v).tone === 'bad' || v.phase === 'unknown' || v.phase === 'resolving' || !!v.task?.retry || !!v.old_overdue || v.health.status === 'bad'
 }
 

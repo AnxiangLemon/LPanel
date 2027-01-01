@@ -75,31 +75,33 @@ func (i *instance) vars() map[string]string {
 // state is everything a restarted panel needs. One file per project, replaced
 // atomically, so an update is either before or after its commit.
 type state struct {
-	Desired  string         `json:"desired"`
-	Cur      *instance      `json:"cur,omitempty"`
-	Old      *instance      `json:"old,omitempty"`  // draining after a switch in either direction
-	Next     *instance      `json:"next,omitempty"` // candidate of an unfinished update
-	Slot     int            `json:"slot"`
-	Release  string         `json:"release,omitempty"`
-	Previous string         `json:"previous,omitempty"`
-	ExeSync  *exeSyncRecord `json:"exe_sync,omitempty"`
-	Saved    string         `json:"saved,omitempty"` // confirmed group 1 of the body rule
+	Desired       string         `json:"desired"`
+	Cur           *instance      `json:"cur,omitempty"`
+	Old           *instance      `json:"old,omitempty"`  // draining after a switch in either direction
+	Next          *instance      `json:"next,omitempty"` // candidate of an unfinished update
+	Slot          int            `json:"slot"`
+	Release       string         `json:"release,omitempty"`
+	Previous      string         `json:"previous,omitempty"`
+	DirectRelease bool           `json:"direct_release,omitempty"`
+	Restarting    *restartPlan   `json:"restarting,omitempty"`
+	ExeSync       *exeSyncRecord `json:"exe_sync,omitempty"`
+	Saved         string         `json:"saved,omitempty"` // confirmed group 1 of the body rule
 }
 
 // task is the one operation allowed on a project at a time.
 type task struct {
-	name     string
-	who      store.Actor
-	began    time.Time
-	quiet    bool // internal step, not shown or recorded
-	cancel   context.CancelFunc
-	ctx      context.Context
-	done     chan struct{}
-	can      bool          // cancelling is safe right now
-	retry    bool          // an automatic retry can yield to a settings change or removal
-	force    chan struct{} // only during a user-requested graceful stop
-	result   error         // read after done
-	selected bool          // the launch is an explicit version change
+	name        string
+	who         store.Actor
+	began       time.Time
+	quiet       bool // internal step, not shown or recorded
+	cancel      context.CancelFunc
+	ctx         context.Context
+	done        chan struct{}
+	can         bool          // cancelling is safe right now
+	retry       bool          // an automatic retry can yield to a settings change or removal
+	force       chan struct{} // only during a user-requested graceful stop
+	waitingExit bool          // waiting for an unconfirmed version to release the project
+	result      error         // read after done
 }
 
 // Keep the exited launcher's identity briefly. Its child may only bind the
@@ -142,6 +144,7 @@ type unit struct {
 
 	releasesRev atomic.Uint64  // uploads and cleanup also run outside mu
 	copyWG      sync.WaitGroup // drained after supervisor cancellation
+	restartWG   sync.WaitGroup // restart deployments may be resumed by the next panel
 	update      *UpdateView
 	oldState    string
 	uploading   bool
@@ -158,6 +161,16 @@ var (
 
 func (u *unit) statePath() string {
 	return filepath.Join(u.m.data(), "project-"+u.id+".json")
+}
+
+// Older panels retained the last rolling release even when the project had
+// switched back to running its original executable. Only an explicit direct
+// deployment may override that path on a later start.
+func (u *unit) selectedRelease() string {
+	if u.cfg.Mode == config.Watch || !u.cfg.Update.Enabled && !u.st.DirectRelease {
+		return ""
+	}
+	return u.st.Release
 }
 
 // save must succeed before anything that depends on it happens.
@@ -545,20 +558,20 @@ func (u *unit) restart(who store.Actor) error {
 	if u.awaitingChild() {
 		return errChildPending
 	}
-	if p := u.proc; p != nil && !p.Exited() && (runtime.GOOS == "linux" || u.cfg.Update.Enabled && len(u.cfg.Update.RequiredFiles) > 0) {
+	if p := u.proc; p != nil && !p.Exited() && (runtime.GOOS == "linux" || u.st.DirectRelease || u.cfg.Update.Enabled && len(u.cfg.Update.RequiredFiles) > 0) {
 		if err := u.canBegin(); err != nil {
 			return err
 		}
 		// Check the replacement before disabling traffic or signalling the
 		// live process. Account and file lookups can block, so recheck state.
-		cfg, rid, desired := u.cfg, u.st.Release, u.st.Desired
+		cfg, rid, desired := u.cfg, u.selectedRelease(), u.st.Desired
 		u.mu.Unlock()
 		err := u.checkRestart(cfg, rid)
 		u.mu.Lock()
 		if err != nil {
 			return fmt.Errorf("重启前检查未通过：%w", err)
 		}
-		if u.proc != p || p.Exited() || u.st.Release != rid || u.st.Desired != desired ||
+		if u.proc != p || p.Exited() || u.selectedRelease() != rid || u.st.Desired != desired ||
 			u.phase == Unknown || u.m.ctx.Err() != nil || !reflect.DeepEqual(u.cfg, cfg) {
 			return errors.New("项目设置或运行状态已变化，请重新确认后再重启")
 		}
@@ -591,12 +604,16 @@ func (u *unit) restart(who store.Actor) error {
 func (u *unit) terminate(t *task) error {
 	u.mu.Lock()
 	p, inst, run := u.proc, u.st.Cur, u.run
+	var closing <-chan struct{}
+	if u.st.Restarting != nil {
+		closing = u.m.ctx.Done()
+	}
 	u.mu.Unlock()
 	if p == nil {
 		return nil
 	}
 	err := u.blockTraffic(t.ctx)
-	if err == nil {
+	if err == nil && !p.Exited() {
 		err = notify(p, inst)
 	}
 	if err == nil {
@@ -611,6 +628,8 @@ func (u *unit) terminate(t *task) error {
 		case <-p.Done():
 		case <-force:
 			err = killAndWait(p)
+		case <-closing:
+			err = errCancelled
 		case <-time.After(time.Duration(run.Stop.Timeout) * time.Second):
 			err = fmt.Errorf("已等待 %d 秒，程序仍在运行", run.Stop.Timeout)
 		}
@@ -626,6 +645,11 @@ func (u *unit) terminate(t *task) error {
 		u.overdue = true
 		u.reason = fmt.Sprintf("主进程已退出，子进程 %d 仍在监听端口 %d", u.proc.PID, inst.Port)
 		return errors.New(u.reason)
+	}
+	if r := u.st.Restarting; r != nil && u.previous != nil {
+		// If the launcher has just exited, retain a read-only wait across a
+		// panel restart. These identities never grant control of a process.
+		r.Children = p.LiveChildren()
 	}
 	u.drop()
 	return errors.Join(err, u.save())
@@ -676,6 +700,14 @@ func (u *unit) kill(who store.Actor, old bool, target *KillTarget) error {
 	if target != nil && (p.PID != target.PID || ms(p.StartedAt) != target.Started) {
 		u.mu.Unlock()
 		return errors.New("进程已更换，请重新确认要结束的进程")
+	}
+	if !old && u.task != nil && u.task.waitingExit {
+		// The deployment keeps ownership of recovery. Signal only the exact
+		// rejected candidate and let its existing waiter continue the rollback.
+		u.mu.Unlock()
+		err := killAndWait(p)
+		u.audit(who, "强制结束未通过检查的版本", err, "")
+		return err
 	}
 	if t := u.task; !old && t != nil && t.force != nil {
 		u.audit(t.who, t.name, nil, "等待退出期间改为强制结束")
@@ -809,7 +841,7 @@ func (u *unit) resume(routes map[string]string) {
 				u.overdue, u.reason = true, "上次停止后进程仍在运行"
 			}
 			u.routed = c.Slot >= 0 && routes[u.id] == c.target()
-			if u.routed {
+			if u.routed && u.st.Restarting == nil {
 				u.recordDeployment(c, p.StartedAt)
 			}
 			go u.watch(p)
@@ -821,6 +853,10 @@ func (u *unit) resume(routes map[string]string) {
 			u.reason = fmt.Sprintf("进程 %d 可能仍在运行，但面板没有权限确认。请以相同的身份运行面板，或先手动停止它", c.PID)
 			return // keep the record, touch nothing
 		}
+	}
+	if u.st.Restarting != nil {
+		u.resumeRestart()
+		return
 	}
 	if c := u.st.Next; c != nil {
 		p, err := process.Attach(c.Identity)
@@ -883,7 +919,7 @@ func (u *unit) configure(p config.Project, persist func() error) error {
 	if u.st.Next != nil {
 		return errUnresolved
 	}
-	newProgram := filepath.Base(p.Exe) != filepath.Base(u.cfg.Exe)
+	newProgram := u.changesProgram(p)
 	if u.retiring() && (newProgram || p.Update.Enabled != u.cfg.Update.Enabled ||
 		p.Listen() != u.cfg.Listen() || !reflect.DeepEqual(p.Update.Slots, u.cfg.Update.Slots)) {
 		return errors.New("还有一个版本正在退出，请等它退出后再更换程序或修改流量入口和内部端口")
@@ -900,8 +936,12 @@ func (u *unit) configure(p config.Project, persist func() error) error {
 	if switchWatch || cancelRetry {
 		u.st.Desired = wantStopped
 	}
-	if newProgram && u.st.Release != "" {
+	if newProgram {
 		u.st.Release, u.st.Previous = "", "" // another program: import it on the next start
+		u.st.DirectRelease = false
+	}
+	if p.Update.Enabled {
+		u.st.DirectRelease = false
 	}
 	if !p.Update.SyncExe || p.Exe != u.cfg.Exe {
 		u.st.ExeSync = nil
@@ -948,10 +988,11 @@ func (u *unit) configure(p config.Project, persist func() error) error {
 	u.cfg = p
 	if u.proc == nil || p.Mode == config.Watch {
 		u.run = p
-	} else if u.run.Update.Enabled && p.Update.Enabled {
+	} else if u.run.Update.Enabled == p.Update.Enabled {
 		// These checks and timers belong to the panel. The running program needs no
 		// restart, and a drain already in progress uses its own snapshot.
 		u.run.Update.StartTimeout = p.Update.StartTimeout
+		u.run.Update.Keep = p.Update.Keep
 		u.run.Update.DrainTimeout = p.Update.DrainTimeout
 		u.run.Update.SyncExe = p.Update.SyncExe
 		u.run.Update.RequiredFiles = p.Update.RequiredFiles

@@ -76,22 +76,23 @@ func Attach(id Identity) (*Proc, error) {
 	return p, nil
 }
 
-// HasLiveChildren is a hint to delay a restart while a child starts up.
+// LiveChildren is a hint to delay a restart while a child starts up.
 // Session membership alone is never enough to take over the listener.
-func (p *Proc) HasLiveChildren() bool {
+func (p *Proc) LiveChildren() []Identity {
 	if p.sys.session <= 1 {
-		return false
+		return nil
 	}
+	var children []Identity
 	for _, pid := range pids() {
 		if sid, err := unix.Getsid(pid); err != nil || sid != p.sys.session || pid == p.PID {
 			continue
 		}
 		st, err := stat(pid)
 		if err == nil && st.session == p.sys.session && st.start >= p.Start && st.state != "Z" && st.state != "X" {
-			return true
+			children = append(children, Identity{PID: pid, Start: st.start, Boot: p.Boot})
 		}
 	}
-	return false
+	return children
 }
 
 // Linux reparents an orphan immediately. Only accept an inherited launch

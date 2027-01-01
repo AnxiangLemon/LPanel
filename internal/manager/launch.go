@@ -18,30 +18,50 @@ import (
 // launch starts the program on the right port. Traffic is let in later, once
 // the health check has confirmed who is answering.
 func (u *unit) launch(t *task) error {
+	return u.launchVersion(t, "")
+}
+
+// A candidate runs with the saved project settings but becomes the selected
+// release only after it has passed the deployment checks.
+func (u *unit) launchVersion(t *task, candidate string) error {
 	u.mu.Lock()
 	// A restart may have just stopped a launcher whose child is booting.
 	if u.awaitingChild() {
 		u.mu.Unlock()
 		return errChildPending
 	}
-	cfg := u.cfg
+	cfg, release, deploying := u.cfg, u.selectedRelease(), u.st.Restarting != nil
 	u.mu.Unlock()
 	if t.ctx.Err() != nil {
 		return errCancelled
 	}
-	if err := u.waitFor(t, cfg.WaitFor); err != nil {
-		return err
+	if !deploying {
+		if err := u.waitFor(t, cfg.WaitFor); err != nil {
+			return err
+		}
 	}
-	slot, port, exe, release := -1, cfg.Port, cfg.Exe, ""
-	if cfg.Update.Enabled {
+	slot, port, exe := -1, cfg.Port, cfg.Exe
+	if candidate != "" {
+		release = candidate
+	} else if cfg.Update.Enabled {
 		rel, err := u.ensureRelease(cfg)
 		if err != nil {
 			return err
 		}
+		release = rel.ID
+	} else if release != "" {
+		if err := u.checkRestart(cfg, release); err != nil {
+			return err
+		}
+	}
+	if release != "" {
+		exe = u.exeIn(cfg, release)
+	}
+	if cfg.Update.Enabled {
 		u.mu.Lock()
 		slot = u.st.Slot & 1
 		u.mu.Unlock()
-		port, exe, release = cfg.Update.Slots[slot], u.exeIn(cfg, rel.ID), rel.ID
+		port = cfg.Update.Slots[slot]
 		if err := u.m.ensureGate(); err != nil {
 			return err
 		}
@@ -56,7 +76,7 @@ func (u *unit) launch(t *task) error {
 	}
 	p, inst, err := u.spawn(cfg, exe, slot, port, release)
 	if err != nil {
-		if _, ok := errors.AsType[*portConflict](err); ok {
+		if _, ok := errors.AsType[*portConflict](err); ok && !deploying {
 			u.mu.Lock()
 			defer u.mu.Unlock()
 			// A launcher can exit before its child opens the listening socket.
@@ -72,13 +92,7 @@ func (u *unit) launch(t *task) error {
 	u.previous, u.conflict, u.conflicts = nil, nil, 0
 	u.phase, u.reason, u.overdue, u.routed = Running, "", false, false
 	u.health, u.nextCheck = HealthView{}, time.Time{}
-	if release != "" {
-		u.st.Release = release
-		inst.Selected = t.selected
-		if inst.Selected && cfg.Update.SyncExe {
-			u.st.ExeSync = &exeSyncRecord{Release: release, Target: cfg.Exe, Status: "pending"}
-		}
-	}
+	inst.Selected = candidate != "" && candidate != u.selectedRelease()
 	go u.watch(p)
 	if err := u.save(); err != nil {
 		// Without a record the next panel could not recognise it.
@@ -129,12 +143,12 @@ func (u *unit) waitFor(t *task, addrs []string) error {
 
 func launchSpec(cfg config.Project, exe string) (process.Spec, error) {
 	s := process.Spec{Exe: exe, Dir: cfg.Workdir, User: cfg.Linux.User, Group: cfg.Linux.Group}
-	if cfg.Update.Enabled || cfg.Linux.User != "" {
+	if cfg.Update.Enabled || exe != cfg.Exe || cfg.Linux.User != "" {
 		if err := checkInterpreter(&s); err != nil {
 			return s, err
 		}
 	}
-	if cfg.Update.Enabled {
+	if cfg.Update.Enabled || exe != cfg.Exe {
 		for _, name := range cfg.Update.RequiredFiles {
 			s.ReadFiles = append(s.ReadFiles, filepath.Join(filepath.Dir(exe), name))
 		}

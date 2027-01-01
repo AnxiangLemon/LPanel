@@ -95,3 +95,41 @@ func TestUpdateTimeouts(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacyRestartProjects(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "app")
+	path := filepath.Join(dir, "projects.toml")
+	raw := "[[project]]\nid='worker'\nname='Worker'\nmode='guard'\nexe='" + exe + "'\n" +
+		"[[project]]\nid='site'\nname='Site'\nmode='manual'\nexe='" + exe + "'\nport=8080\n[project.health]\ntype='http'\npath='/ready'\n" +
+		"[[project]]\nid='old'\nname='Old'\nmode='manual'\nexe='" + exe + "'\n[project.update]\nenabled=false\nkeep=-1\nrequired_files=['../file']\n"
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	list, err := LoadProjects(dir)
+	if err != nil || len(list) != 3 {
+		t.Fatalf("could not read previous projects: %+v %v", list, err)
+	}
+	for _, p := range list[:2] {
+		if p.Exe != exe || p.Update.Enabled || p.Update.Keep != 3 || p.Update.StartTimeout != 60 || len(p.Update.Slots) != 0 {
+			t.Fatalf("unexpected restart defaults: %+v", p)
+		}
+	}
+	if list[0].Port != 0 || list[0].Mode != Guard || list[1].Health.Path != "/ready" || list[1].Mode != Manual {
+		t.Fatal("changed existing settings")
+	}
+	if list[2].Validate() == nil || list[2].Update.ValidateRelease() == nil {
+		t.Fatal("accepted dormant invalid options for a new deployment")
+	}
+	for _, invalid := range []Update{{StartTimeout: -1}, {Keep: 51}, {RequiredFiles: []string{"../file"}}} {
+		p := list[0]
+		p.Update = invalid
+		p.Normalize()
+		if p.Validate() == nil {
+			t.Fatalf("accepted invalid restart settings: %+v", invalid)
+		}
+	}
+	if after, err := os.ReadFile(path); err != nil || string(after) != raw {
+		t.Fatal("loading old projects rewrote their configuration")
+	}
+}

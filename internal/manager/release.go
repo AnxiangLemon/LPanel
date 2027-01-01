@@ -287,9 +287,29 @@ func locate(dir, exe string) (string, error) {
 		candidate = filepath.Join(dir, f.Name())
 	}
 	if candidate == "" {
+		// Distributions often ship bin/app-linux-amd64 for an installation
+		// registered as app. Never guess between unrelated files under bin/.
+		bin := filepath.Join(dir, "bin")
+		target := filepath.Join(bin, exe)
+		if st, err := os.Lstat(target); err == nil && st.Mode().IsRegular() {
+			return bin, nil
+		} else if errors.Is(err, os.ErrNotExist) {
+			src := filepath.Join(bin, platformFilename(exe))
+			if st, err := os.Lstat(src); err == nil && st.Mode().IsRegular() {
+				return bin, rename(src, target)
+			}
+		}
 		return "", fmt.Errorf("压缩包中没有找到 %s，请检查主程序名称和目录", exe)
 	}
 	return dir, rename(candidate, target)
+}
+
+func platformFilename(exe string) string {
+	ext := ""
+	if runtime.GOOS == "windows" {
+		ext = filepath.Ext(exe)
+	}
+	return strings.TrimSuffix(exe, ext) + "-" + runtime.GOOS + "-" + nativeArch + ext
 }
 
 // The selected program always goes through the normal platform check after
@@ -317,7 +337,12 @@ func (u *unit) protected() map[string]string {
 			m[id] = why
 		}
 	}
-	put(u.st.Release, "current")
+	put(u.selectedRelease(), "current")
+	// A disabled rolling deployment may be selected again when re-enabled.
+	put(u.st.Release, "busy")
+	if r := u.st.Restarting; r != nil {
+		put(r.Target, "busy")
+	}
 	for _, i := range []*instance{u.st.Cur, u.st.Next, u.st.Old} {
 		if i != nil {
 			put(i.Release, "busy")
@@ -330,7 +355,7 @@ func (u *unit) protected() map[string]string {
 // Callers hold mu through removal. A candidate can already be starting before
 // its process is recorded in st.Next, so protected alone is not sufficient.
 func (u *unit) canRemoveRelease(id string) bool {
-	return !u.removed && !u.update.switching() && u.protected()[id] == ""
+	return !u.removed && u.cfg.Mode != config.Watch && !u.update.switching() && u.protected()[id] == ""
 }
 
 // prune keeps the newest versions and everything still referenced. It only
@@ -348,7 +373,7 @@ func (u *unit) prune() {
 		// Another deployment may have started while we read the directory.
 		u.mu.Lock()
 		cfg := u.cfg.Update
-		if cfg.Enabled && cfg.Keep > 0 && i >= cfg.Keep && u.canRemoveRelease(r.ID) {
+		if cfg.Keep > 0 && i >= cfg.Keep && u.canRemoveRelease(r.ID) {
 			u.removeRelease(r.ID)
 		}
 		u.mu.Unlock()

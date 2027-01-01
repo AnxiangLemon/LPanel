@@ -73,7 +73,7 @@ type ProjectLogs struct {
 }
 
 type Update struct {
-	Enabled       bool     `toml:"enabled,omitempty" json:"enabled"`
+	Enabled       bool     `toml:"enabled,omitempty" json:"enabled"`             // smooth switching; direct restart is the default
 	SyncExe       bool     `toml:"sync_exe,omitempty" json:"sync_exe,omitempty"` // mirror the serving program to the original path
 	Slots         []int    `toml:"slots,omitempty" json:"slots"`
 	Public        bool     `toml:"public,omitempty" json:"public"`
@@ -164,9 +164,9 @@ func (p *Project) Normalize() {
 		p.Stop.Method = "signal"
 	}
 	p.Stop.Timeout = or(p.Stop.Timeout, 30)
+	p.Update.Keep = or(p.Update.Keep, 3)
+	p.Update.StartTimeout = or(p.Update.StartTimeout, 60)
 	if p.Update.Enabled {
-		p.Update.Keep = or(p.Update.Keep, 3)
-		p.Update.StartTimeout = or(p.Update.StartTimeout, 60)
 		p.Update.DrainTimeout = or(p.Update.DrainTimeout, 30)
 	} else {
 		p.Update.SyncExe = false
@@ -276,18 +276,12 @@ func (p *Project) validateLaunch() error {
 	if p.Stop.Timeout < 1 || p.Stop.Timeout > 3600 {
 		return errors.New("停止等待时间应在 1 到 3600 秒之间")
 	}
-	if !p.Update.Enabled {
-		return nil
-	}
 	u := p.Update
-	if len(u.RequiredFiles) > 64 {
-		return errors.New("必需文件最多可填写 64 个")
+	if err := u.ValidateRelease(); err != nil {
+		return err
 	}
-	for _, path := range u.RequiredFiles {
-		if path == "." || !fs.ValidPath(path) || !filepath.IsLocal(path) ||
-			strings.ContainsAny(path, ":\x00") || strings.Contains(path, "{{") {
-			return fmt.Errorf("必需文件请填写版本目录内的相对路径，不能包含占位符或 ..：%s", path)
-		}
+	if !u.Enabled {
+		return nil
 	}
 	switch {
 	case p.Port == 0:
@@ -298,10 +292,6 @@ func (p *Project) validateLaunch() error {
 		return errors.New("内部端口不能和对外端口相同")
 	case slices.ContainsFunc(u.Slots, func(n int) bool { return n < 1 || n > 65535 }):
 		return errors.New("内部端口应在 1 到 65535 之间")
-	case u.Keep < 1 || u.Keep > 50:
-		return errors.New("保留版本数应在 1 到 50 之间")
-	case u.StartTimeout < 1 || u.StartTimeout > 3600:
-		return errors.New("启动超时应在 1 到 3600 秒之间")
 	case u.DrainTimeout < 1 || u.DrainTimeout > 3600:
 		return errors.New("排空超时应在 1 到 3600 秒之间")
 	case !p.usesPort():
@@ -310,6 +300,26 @@ func (p *Project) validateLaunch() error {
 	for _, b := range u.Block {
 		if !strings.HasPrefix(b, "/") {
 			return fmt.Errorf("禁止外部访问的路径应以 / 开头：%s", b)
+		}
+	}
+	return nil
+}
+
+// ValidateRelease checks the settings used by both deployment strategies.
+func (u Update) ValidateRelease() error {
+	if u.Keep < 1 || u.Keep > 50 {
+		return errors.New("保留版本数应在 1 到 50 之间")
+	}
+	if u.StartTimeout < 1 || u.StartTimeout > 3600 {
+		return errors.New("启动超时应在 1 到 3600 秒之间")
+	}
+	if len(u.RequiredFiles) > 64 {
+		return errors.New("必需文件最多可填写 64 个")
+	}
+	for _, path := range u.RequiredFiles {
+		if path == "." || !fs.ValidPath(path) || !filepath.IsLocal(path) ||
+			strings.ContainsAny(path, ":\x00") || strings.Contains(path, "{{") {
+			return fmt.Errorf("必需文件请填写版本目录内的相对路径，不能包含占位符或 ..：%s", path)
 		}
 	}
 	return nil
@@ -361,7 +371,16 @@ func LoadProjects(dir string) ([]Project, error) {
 	for i := range f.Project {
 		p := &f.Project[i]
 		p.Normalize()
-		if err := p.Validate(); err != nil {
+		// Older panels ignored every update option when smooth switching
+		// was off. A dormant invalid option must not prevent startup or the
+		// adoption of unrelated projects. Keep the original values and check
+		// them before a deployment or an explicit settings edit.
+		launch := *p
+		if !p.Update.Enabled && p.Mode != Watch && p.Update.ValidateRelease() != nil {
+			launch.Update = Update{}
+			launch.Normalize()
+		}
+		if err := launch.Validate(); err != nil {
 			return nil, fmt.Errorf("projects.toml 中的项目 %q：%w", or2(p.Name, p.ID), err)
 		}
 		if seen[p.ID] {

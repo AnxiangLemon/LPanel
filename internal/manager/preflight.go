@@ -31,7 +31,7 @@ func (m *Manager) Preflight(id, rid string) (Preflight, error) {
 // existing process off line. Never import a new version during this check.
 func (u *unit) checkRestart(cfg config.Project, rid string) error {
 	exe := cfg.Exe
-	if cfg.Update.Enabled {
+	if cfg.Update.Enabled || rid != "" {
 		if rid != "" {
 			if _, err := u.release(rid); err != nil {
 				return err
@@ -64,12 +64,12 @@ func checkFirstImport(cfg config.Project) error {
 func (u *unit) checkDeployment(rid string) (config.Project, Release, Preflight, error) {
 	u.mu.Lock()
 	cfg, rss := u.cfg, uint64(0)
-	if u.proc != nil && u.usage.valid {
+	if cfg.Update.Enabled && u.proc != nil && u.usage.valid {
 		rss = u.usage.Mem
 	}
 	u.mu.Unlock()
-	if !cfg.Update.Enabled {
-		return cfg, Release{}, Preflight{}, errors.New("这个项目没有启用平滑更新")
+	if cfg.Mode == config.Watch {
+		return cfg, Release{}, Preflight{}, errors.New("仅监控的项目不能发布版本")
 	}
 	rel, err := u.release(rid)
 	if err != nil {
@@ -113,7 +113,7 @@ func resourceReport(system *SystemView, rss, free uint64, diskErr error) Preflig
 			if rss > avail {
 				r.Warnings = append(r.Warnings, "可用内存低于当前主进程占用，新旧版本同时运行时可能内存不足。")
 			} else if avail < system.MemTotal/10 {
-				r.Warnings = append(r.Warnings, "可用内存不足 10%，请确认能同时运行两个版本。")
+				r.Warnings = append(r.Warnings, "可用内存不足 10%，请确认有足够内存启动新版。")
 			}
 		}
 	} else {
@@ -134,6 +134,9 @@ func resourceReport(system *SystemView, rss, free uint64, diskErr error) Preflig
 // Check only files explicitly required by this project, relative to the
 // selected release, never the shared working directory or another release.
 func checkReleaseFiles(cfg config.Project, exe string) error {
+	if err := cfg.Update.ValidateRelease(); err != nil {
+		return err
+	}
 	if st, err := os.Stat(cfg.Workdir); err != nil || !st.IsDir() {
 		return fmt.Errorf("工作目录不存在或无法访问：%s", cfg.Workdir)
 	}

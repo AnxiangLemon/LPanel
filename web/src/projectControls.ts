@@ -2,18 +2,24 @@ import type { PortConflict, Preflight, View } from './api'
 
 const pausedConflict = (v: View) => v.mode === 'guard' && v.phase === 'failed' && !!v.port_conflict && !v.retry_at
 
+// The legacy updates flag selects smooth switching. Both strategies use releases.
+export function supportsReleases(v?: View) {
+  return v?.mode === 'guard' || v?.mode === 'manual'
+}
+
 // A retry timer or a start waiting on dependencies has no PID to stop yet.
 export function projectControls(v: View, canChange = false) {
   const managed = v.mode !== 'watch' && v.phase !== 'unknown'
   const idle = !v.waiting_child && !v.task && !v.pid && ['stopped', 'backoff', 'failed'].includes(v.phase)
   const running = managed && !v.task && !!v.pid && v.phase === 'running'
   const canEscalate = managed && v.phase === 'stopping' && !!v.task?.can_kill && !!v.pid && !!v.started
-  const launching = v.phase === 'starting' || v.phase === 'waiting'
+  const updating = v.update?.status === 'running'
+  const launching = !updating && (v.phase === 'starting' || v.phase === 'waiting')
   const retrying = managed && ((idle && !!v.retry_at) || (launching && !v.pid && !!v.task?.retry))
   const draining = v.old_overdue || v.slots?.some(s => s.state === 'drain')
   let stop = ''
   if (running) stop = v.overdue ? '再次停止' : '停止'
-  else if (managed && v.waiting_child) stop = '停止'
+  else if (managed && v.waiting_child && !updating) stop = '停止'
   else if (retrying) stop = '停止重试'
   else if (managed && launching) stop = '取消启动'
   else if (managed && idle && v.mode === 'guard' && v.phase === 'failed') stop = pausedConflict(v) ? '标为已停止' : '停止'
@@ -62,20 +68,35 @@ export function killTarget(v: View, old = false) {
   if (p?.pid) return { pid: p.pid, started: p.started }
 }
 
+export function killMessage(v: View, pid: number, old = false) {
+  const risk = `将立即结束进程 ${pid} 和它启动的子进程，未保存的数据可能丢失。`
+  if (old) return risk
+  const rollback = v.phase === 'stopping' && v.task?.can_kill && v.update?.status === 'running'
+  return risk + (rollback ? '\n新版退出后，面板会继续自动回退，恢复更新前的状态。' : '\n结束后不会自动重启。')
+}
+
 // Recheck the project after the preflight request and again after confirmation.
 export function sameDeployment(v: View, selected: View) {
-  return v.updates && v.id === selected.id && v.pid === selected.pid && v.started === selected.started &&
-    v.phase === selected.phase && v.release === selected.release && v.releases_rev === selected.releases_rev &&
+  return supportsReleases(v) && v.mode === selected.mode && v.updates === selected.updates && v.health_type === selected.health_type &&
+    v.id === selected.id && v.pid === selected.pid && v.started === selected.started &&
+    v.phase === selected.phase && v.retry_at === selected.retry_at && v.release === selected.release && v.releases_rev === selected.releases_rev &&
     v.port === selected.port && !!v.pending === !!selected.pending && !!v.exe_sync === !!selected.exe_sync
 }
 
 export function deployMessage(v: View, back: boolean, check: Preflight) {
   const resources = [check.summary, ...(check.warnings || []).map(w => '• ' + w)].filter(Boolean).join('\n')
-  const text = v.pid
-    ? '目标版本通过检查后才开始接收新请求。切换后如果复核失败，面板会尝试切回原版本。\n耗时过长的请求和 WebSocket 连接可能中断。'
-    : '项目没有运行，会直接用这个版本启动。'
+  let text: string
+  if (!v.pid) {
+    text = v.retry_at
+      ? '项目正在等待重试，会直接用这个版本启动。启动或检查失败时，面板会自动回退并尝试启动原版本。'
+      : '项目没有运行，会直接用这个版本启动。启动或检查失败时恢复原版本选择，保持停止。'
+  } else {
+    text = v.updates
+      ? '目标版本通过检查后才开始接收新请求。切换后如果复核失败，面板会自动回退。\n耗时过长的请求和 WebSocket 连接可能中断。'
+      : '先停止当前版本，再启动目标版本，服务会短暂中断。启动或检查失败时，面板会自动回退并尝试重新启动原版本。'
+  }
   const extra = back ? '\n回退会启动旧版本，不会撤销数据库或共享配置的变更。' : ''
-  const copy = v.exe_sync ? '\n成功后会把主程序同步到原路径，保留原配置和依赖文件。' : ''
+  const copy = v.updates && v.exe_sync ? '\n成功后会把主程序同步到原路径，保留原配置和依赖文件。' : ''
   return [resources, text + extra + copy].filter(Boolean).join('\n\n')
 }
 

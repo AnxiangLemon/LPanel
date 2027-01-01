@@ -92,31 +92,15 @@ func (u *unit) deploy(who store.Actor, rid string) error {
 	if rid == u.st.Previous || !rel.Deployed.IsZero() {
 		name = "回退到 " + rel.Label
 	}
-	if u.proc == nil && u.task == nil {
-		// Select and start under one lock. startLocked persists the selection
-		// with the desired state. No copy is made until this run gets traffic.
-		before := u.st
-		changed := rid != u.st.Release
-		if changed {
-			u.st.Previous, u.st.Release = u.st.Release, rid
-			u.st.ExeSync = nil
-		}
-		if err := u.startLocked(who); err != nil {
-			u.st = before
-			u.mu.Unlock()
-			return err
-		}
-		u.task.selected = changed
-		u.mu.Unlock()
-		u.audit(who, name, nil, "")
-		return nil
-	}
 	defer u.mu.Unlock()
-	if u.proc != nil && (u.st.Cur.Slot < 0 || u.pending()) {
+	if u.proc != nil && (u.pending() || (u.st.Cur.Slot >= 0) != cfg.Update.Enabled) {
 		return errors.New("设置已修改，请先重启一次项目，再进行更新")
 	}
 	if u.st.Cur != nil && u.st.Cur.Release == rid {
 		return errors.New("这就是当前运行的版本")
+	}
+	if !cfg.Update.Enabled || u.proc == nil {
+		return u.startRestartUpdate(who, name, rel)
 	}
 	if u.task != nil && u.task.quiet {
 		return errors.New("当前版本正在接入流量，请稍后再试")
@@ -124,10 +108,6 @@ func (u *unit) deploy(who store.Actor, rid string) error {
 	t, err := u.begin(name, who)
 	if err != nil {
 		return err
-	}
-	if u.proc == nil {
-		u.abandon(t)
-		return errors.New("项目刚刚退出，请稍后再试")
 	}
 	t.can = true
 	from := u.st.Cur.Release
@@ -214,6 +194,9 @@ func (u *unit) ready(ctx context.Context, cfg *config.Project, p *process.Proc, 
 	last := errors.New("检查超时")
 	for passed := 0; ctx.Err() == nil && time.Now().Before(deadline); {
 		mark, err := verify(ctx, cfg, p, inst, saved)
+		if p.Exited() {
+			return "", fmt.Errorf("进程启动后退出（%s），原因见日志", p.ExitText())
+		}
 		if ctx.Err() != nil || !time.Now().Before(deadline) {
 			break // A late reply must not send traffic to the candidate.
 		}
@@ -230,7 +213,7 @@ func (u *unit) ready(ctx context.Context, cfg *config.Project, p *process.Proc, 
 		}
 		select {
 		case <-p.Done():
-			return "", fmt.Errorf("新版启动后退出（%s），原因见日志", p.ExitText())
+			return "", fmt.Errorf("进程启动后退出（%s），原因见日志", p.ExitText())
 		case <-ctx.Done():
 		case <-time.After(interval):
 		}
@@ -238,7 +221,7 @@ func (u *unit) ready(ctx context.Context, cfg *config.Project, p *process.Proc, 
 	if errors.Is(ctx.Err(), context.Canceled) {
 		return "", errCancelled
 	}
-	return "", fmt.Errorf("新版在 %d 秒内没有就绪（%s）", cfg.Update.StartTimeout, last)
+	return "", fmt.Errorf("进程在 %d 秒内没有就绪（%s）", cfg.Update.StartTimeout, last)
 }
 
 func (u *unit) route(cfg *config.Project, target string) error {

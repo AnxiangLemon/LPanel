@@ -4,7 +4,7 @@ import { call, get, type Project, type View } from '../api'
 import { confirm, go, guardLeave, route, say, session } from '../state'
 import { projectControls } from '../projectControls'
 import * as A from '../actions'
-import { errorField, preset, projectFields, projectForSave, shouldConfirmExeSync, suggestedSlots } from '../projectForm'
+import { errorField, projectFields, projectForSave, shouldConfirmExeSync, suggestedSlots } from '../projectForm'
 import Pick from '../parts/Pick.vue'
 
 const props = defineProps<{ v?: View }>()
@@ -56,36 +56,20 @@ const modes = [
 ]
 const checks = computed(() => [
   { value: '', label: watchOnly.value ? '连接端口（默认）' : f.up ? '仅在发布时检查端口' : '不检查' },
-  { value: 'tcp', label: '连接端口', hint: '端口能连上就算正常' },
+  { value: 'tcp', label: '连接端口（TCP）', hint: '端口能连上就算正常' },
   { value: 'http', label: '访问网页（HTTP）', hint: '检查网页能否正常打开，也可核对返回的内容' },
 ])
-// Common setups for a new project: each one fills the fields it needs, and
-// everything it leaves alone keeps its default.
 const scenes = [
-  { value: 'plain', label: '普通程序', hint: '后台常驻运行，意外退出后自动重启' },
-  { value: 'web', label: '普通网站', hint: '定时打开网页检查是否正常，适合只运行一份的网站' },
-  { value: 'rollout', label: '网站 · 平滑更新', hint: '先检查新版，再让访客使用。适合能同时运行两份的网站' },
-  { value: 'watch', label: '已经在运行的程序', hint: '例如 Redis，只查看状态和日志，不干涉启停' },
+  { value: 'managed', label: '托管程序', hint: '由面板启停、更新和回退，适合后台程序和网站' },
+  { value: 'watch', label: '只看不动', hint: '只查看已有服务的状态和日志，例如 Redis' },
 ]
-const sceneTips: Record<string, string> = {
-  plain: '填写名称和可执行文件即可添加，其他设置保持默认即可。',
-  web: '填写网站程序的路径和端口，默认检查首页。需要上传新版并自动切换时，选择“网站 · 平滑更新”。',
-  rollout: '访客始终使用同一个端口。网站程序需要支持更换端口，第一次接入前请先停掉占用访问端口的程序。',
-  watch: '只需填写名称和端口，面板不会启动、停止或修改它。',
-}
-const scene = ref('plain')
-// Changing the management mode directly should also update the selected card.
-// Do not reapply a preset here, as it would overwrite manual choices.
-watch(watchOnly, watching => {
-  if (id) return
-  if (watching) scene.value = 'watch'
-  else if (scene.value === 'watch') scene.value = f.up ? 'rollout' : f.htype === 'http' ? 'web' : 'plain'
-})
+const scene = computed(() => watchOnly.value ? 'watch' : 'managed')
+let managedMode = 'guard'
 function chooseScene(s: string) {
   if (scene.value === s) return
   const fresh = !changed.value
-  scene.value = s
-  Object.assign(f, preset(s))
+  if (!watchOnly.value) managedMode = f.mode
+  f.mode = s === 'watch' ? 'watch' : managedMode
   if (fresh) settle()
 }
 function moveScene(e: KeyboardEvent) {
@@ -99,11 +83,6 @@ function moveScene(e: KeyboardEvent) {
   group.querySelectorAll('button')[next].focus()
 }
 
-const website = computed(() => !watchOnly.value && (f.up || f.htype === 'http' || scene.value === 'web'))
-function toggleRollout() {
-  if (!id) scene.value = f.up ? 'rollout' : 'web'
-  if (f.up && !f.htype) f.htype = 'http'
-}
 const startup = ref<HTMLDetailsElement>()
 const hasPort = computed(() => f.args.includes('{{port}}') || /^[^=\n]+=.*\{\{port\}\}/m.test(f.env))
 const portHint = computed(() => f.portMethod === 'arg' ? '--port={{port}}' : 'PORT={{port}}')
@@ -181,7 +160,7 @@ async function save() {
   let p: Project | undefined
   try {
     p = projectForSave(f, savedProject.value)
-    if (clearingLaunch.value && !(await confirm('改为只看不动？', '保存后会清除项目的启动、停止和平滑更新设置，包括启动参数和环境变量。程序文件和日志会保留。', '确认更改', true))) return
+    if (clearingLaunch.value && !(await confirm('改为只看不动？', '保存后会清除项目的启动、停止和更新设置，包括启动参数和环境变量。程序文件和日志会保留。', '确认更改', true))) return
     if (shouldConfirmExeSync(p, savedProject.value)) {
       const text = `每次切换或回退成功后，面板会覆盖以下路径的主程序，文件不存在时会创建。\n${p.exe}\n\n本次保存不会改动文件。保存后可在“更新”页点“立即同步当前版本”。原配置和依赖文件保持不变。`
       if (!(await confirm('开启原程序同步？', text, '确认并保存', true))) return
@@ -243,7 +222,7 @@ async function remove() {
     if (route.parts[0] === 'p' && route.parts[1] === id) go('')
   }
 }
-const vars = '{{port}} {{deploy_id}} {{slot}} {{release_dir}}'
+const vars = computed(() => f.up ? '{{port}} {{deploy_id}} {{slot}} {{release_dir}}' : '{{port}} {{deploy_id}} {{release_dir}}')
 </script>
 
 <template>
@@ -263,8 +242,8 @@ const vars = '{{port}} {{deploy_id}} {{slot}} {{release_dir}}'
   </div>
   <form v-if="loaded" ref="form" novalidate :inert="saving || (v && A.pending(v))" :aria-busy="saving" @submit.prevent="save" @keydown="saveKey">
     <section v-if="!id" class="card pad" style="margin-bottom:16px">
-      <p class="eyebrow">第一步 · 选择场景<em>Preset</em></p>
-      <div class="scenes" role="radiogroup" aria-label="这是什么程序" @keydown="moveScene">
+      <p class="eyebrow">项目类型<em>Project type</em></p>
+      <div class="scenes" role="radiogroup" aria-label="项目类型" @keydown="moveScene">
         <button
           v-for="s in scenes" :key="s.value" type="button" role="radio"
           class="scene-card" :aria-checked="scene === s.value" :tabindex="scene === s.value ? 0 : -1" @click="chooseScene(s.value)"
@@ -273,28 +252,38 @@ const vars = '{{port}} {{deploy_id}} {{slot}} {{release_dir}}'
           <small>{{ s.hint }}</small>
         </button>
       </div>
-      <p class="s" style="margin-top:12px">{{ sceneTips[scene] }}</p>
+      <p class="s" style="margin-top:12px">{{ watchOnly ? '只需填写名称和端口，面板不会启动、停止或更新程序。' : '填写名称和可执行文件即可添加。网站可以再填写端口，选择 HTTP 健康检查。' }}</p>
     </section>
     <section class="card">
-      <div class="card-head"><h2>{{ website ? '网站设置' : '基本信息' }}<em>Basics</em></h2></div>
+      <div class="card-head"><h2>基本信息<em>Basics</em></h2></div>
       <div class="field"><label for="f-name">名称</label><input id="f-name" v-model="f.name" required maxlength="60" :placeholder="watchOnly ? '例如 Redis' : '可自行命名，也可先填程序路径自动取名'"></div>
-      <div class="field">
+      <div v-if="id || !watchOnly" class="field">
         <label for="f-mode">管理方式</label>
-        <Pick id="f-mode" v-model="f.mode" :options="modes" wide />
-        <small v-if="clearingLaunch" style="color:var(--warn)">保存后会清除面板中的启动、停止和平滑更新设置。程序文件和日志会保留。</small>
+        <Pick id="f-mode" v-model="f.mode" :options="id ? modes : modes.slice(0, 2)" wide />
+        <small v-if="clearingLaunch" style="color:var(--warn)">保存后会清除面板中的启动、停止和更新设置。程序文件和日志会保留。</small>
         <small v-else-if="watchOnly">面板只查看状态和日志，不干涉启停。</small>
       </div>
       <div v-if="!watchOnly" class="field">
-        <label for="f-exe">{{ website ? '网站程序路径' : '可执行文件' }}</label>
+        <label for="f-exe">可执行文件</label>
         <input id="f-exe" v-model="f.exe" class="mono" required placeholder="服务器上的完整文件路径" aria-describedby="exe-hint">
         <small v-if="v?.updates && v.release && f.up" id="exe-hint">面板从版本目录启动。请保留登记路径和工作目录，{{ f.sync_exe ? '原文件删除后下次同步会重建' : '原文件可以删除' }}。改主程序名或关闭平滑更新时，这里的文件必须存在。</small>
         <small v-else-if="v?.updates && v.release" id="exe-hint">关闭平滑更新后，面板将直接启动这里的程序。保存前请确认文件存在且版本正确。</small>
+        <small v-else-if="v?.release" id="exe-hint">当前使用版本目录中的主程序，工作目录保持不变。请保留原程序路径。</small>
         <small v-else id="exe-hint">Windows 例如 <span class="mono">D:\apps\site.exe</span>，Linux 例如 <span class="mono">/opt/site/site</span>。<template v-if="f.up">首次导入只复制主程序。需要随附依赖时，请在“更新”页上传压缩包。</template></small>
       </div>
+      <div v-if="!watchOnly" class="field">
+        <span id="strategy-label">更新方式</span>
+        <div class="head" role="group" aria-labelledby="strategy-label">
+          <button type="button" :aria-pressed="!f.up" @click="f.up = false">重启更新</button>
+          <button type="button" :aria-pressed="f.up" @click="f.up = true">平滑更新</button>
+        </div>
+        <small v-if="f.up">适合能同时运行两个版本、可指定不同端口的 HTTP 服务。新版通过检查后再切换访问，复核失败会自动回退。</small>
+        <small v-else>先停止旧版，再启动新版，服务会短暂中断。新版启动或检查失败时自动回退。</small>
+      </div>
       <div class="field">
-        <label for="f-port">{{ website ? '访问端口' : '端口' }}</label>
+        <label for="f-port">{{ f.up && !watchOnly ? '访问端口' : '端口' }}</label>
         <input id="f-port" v-model="f.port" inputmode="numeric" placeholder="例如 8080" :required="(!watchOnly && f.up) || ((watchOnly || !!f.htype) && !f.haddr.trim())">
-        <small>{{ watchOnly ? '用于检查是否在线' : f.up ? '访客使用的固定端口，由面板的流量入口监听。' : f.htype ? '填写程序实际监听的端口。面板会连接这个端口检查网站。' : '启动前检查端口是否被占用，可留空' }}</small>
+        <small>{{ watchOnly ? '用于检查是否在线' : f.up ? '访客使用的固定端口，由面板的流量入口监听。首次接入前请先释放这个端口。' : f.htype ? '填写程序实际监听的端口。指定检查地址时可以留空。' : '启动前检查端口是否被占用，可留空' }}</small>
       </div>
       <div v-if="f.up && !watchOnly" class="field">
         <span id="port-label">程序端口</span>
@@ -306,20 +295,26 @@ const vars = '{{port}} {{deploy_id}} {{slot}} {{release_dir}}'
           <span v-else class="pill green cn">已在启动设置中指定</span>
           <button type="button" class="sm" :aria-pressed="!hasPort && f.portMethod === 'custom'" @click="editPort">{{ hasPort ? '查看设置' : '自行填写' }}</button>
         </div>
-        <small v-if="!hasPort && !f.portMethod">按网站支持的方式选一项。例如平时用 site --port=8080 启动，就选第一项。{{ id ? '端口不能改时请关闭平滑更新。' : '端口不能改时请选择“普通网站”。' }}</small>
+        <small v-if="!hasPort && !f.portMethod">按程序支持的方式选一项。例如平时用 site --port=8080 启动，就选第一项。端口不能改时请选择“重启更新”。</small>
         <small v-else-if="!hasPort && f.portMethod === 'custom'">在下方启动参数或环境变量中，把原端口号换成 <span v-pre>{{port}}</span>。</small>
         <small v-else>
           <template v-if="!hasPort">保存时自动添加 <span class="mono">{{ portHint }}</span>。</template>
-          <template v-if="autoSlots[0]">新旧版本分别使用 {{ f.slot1 || autoSlots[0] }} 和 {{ f.slot2 || autoSlots[1] }}，可在平滑更新的高级选项中修改。</template>
+          <template v-if="autoSlots[0]">新旧版本分别使用 {{ f.slot1 || autoSlots[0] }} 和 {{ f.slot2 || autoSlots[1] }}，可在“更新设置”中修改。</template>
         </small>
       </div>
-      <div v-if="website && f.htype === 'http'" class="field">
+      <div class="field">
+        <label for="f-ht">健康检查</label>
+        <Pick id="f-ht" v-model="f.htype" :options="checks" wide />
+        <small v-if="!watchOnly && !f.up && !f.htype">更新时仅确认进程能持续运行。网站建议选择 HTTP 检查。</small>
+        <small v-else>运行期间检查失败只提示，不会自动重启。</small>
+      </div>
+      <div v-if="f.htype === 'http'" class="field">
         <label for="f-hp">检查页面</label>
         <input id="f-hp" v-model="f.hpath" class="mono" placeholder="/" pattern="/.*" title="填写以 / 开头的路径，如 /ready">
         <small>默认检查首页 /。如果首页会跳转或要登录，请填一个无需登录就能打开的路径，如 /ready。</small>
-        <small v-if="f.up">新版连续 3 次返回 {{ f.hstatus || '200' }} 后才会接收新请求。{{ f.haddr ? '当前使用自定义检查地址，请确认它指向新版。' : '切换后会再从访问端口检查一次。' }}</small>
+        <small v-if="f.up && !watchOnly">新版连续 3 次返回 {{ f.hstatus || '200' }} 后才会接收新请求。{{ f.haddr ? '当前使用自定义检查地址，请确认它指向新版。' : '切换后会再从访问端口检查一次。' }}</small>
       </div>
-      <div v-else-if="website && f.up" class="field">
+      <div v-else-if="!watchOnly && f.up" class="field">
         <span>检查页面</span>
         <div class="head"><span class="pill amber cn">仅检查端口</span><button class="sm" type="button" @click="useHTTP">改用网页检查</button></div>
         <small>即使网页显示错误，端口也可能连得上。建议改用网页检查。</small>
@@ -330,7 +325,7 @@ const vars = '{{port}} {{deploy_id}} {{slot}} {{release_dir}}'
       </template>
     </section>
 
-    <details v-if="!watchOnly" ref="startup" class="card" style="margin-top:16px" :open="!website">
+    <details v-if="!watchOnly" ref="startup" class="card" style="margin-top:16px" :open="!f.up">
       <summary><b>启动设置</b><em>Launch</em><small>工作目录、启动参数和环境变量</small></summary>
       <div class="field"><label for="f-dir">工作目录</label><input id="f-dir" v-model="f.workdir" class="mono" :placeholder="defaultWorkdir ? `留空默认使用 ${defaultWorkdir}` : '留空使用程序所在的目录'"></div>
       <div v-if="session?.platform?.startsWith('linux/')" class="field">
@@ -346,21 +341,14 @@ const vars = '{{port}} {{deploy_id}} {{slot}} {{release_dir}}'
       <div class="field"><label for="f-wait">启动前等待</label><textarea id="f-wait" v-model="f.wait_for" rows="2" placeholder="127.0.0.1:6379"></textarea><small>这些地址能连通后才启动，每行一个。适合依赖 Redis、数据库的程序</small></div>
     </details>
 
-    <details class="card" style="margin-top:16px">
-      <summary><b>健康检查</b><em>Health</em><span class="pill cn">{{ checks.find(c => c.value === f.htype)?.label }}</span><small>运行期间检查失败只提示，不会自动重启</small></summary>
-      <div class="field">
-        <label for="f-ht">方式</label>
-        <Pick id="f-ht" v-model="f.htype" :options="checks" wide />
-      </div>
-      <template v-if="f.htype">
-        <div class="field"><label for="f-ha">检查地址</label><input id="f-ha" v-model="f.haddr" class="mono" placeholder="通常留空，自动检查本机的程序端口"><small v-if="f.up">建议留空。固定地址可能检查到旧版。如需指定主机，请用 <span v-pre>{{port}}</span> 表示程序端口。</small></div>
+    <details v-if="f.htype" class="card" style="margin-top:16px">
+      <summary><b>健康检查设置</b><em>Health</em><small>检查地址、间隔和超时</small></summary>
+        <div class="field"><label for="f-ha">检查地址</label><input id="f-ha" v-model="f.haddr" class="mono" placeholder="通常留空，自动检查本机的程序端口"><small v-if="f.up && !watchOnly">建议留空。固定地址可能检查到旧版。如需指定主机，请用 <span v-pre>{{port}}</span> 表示程序端口。</small></div>
         <template v-if="f.htype === 'http'">
-          <div v-if="watchOnly" class="field"><label for="f-hp">路径</label><input id="f-hp" v-model="f.hpath" class="mono"></div>
           <div class="field"><label for="f-hs">期望状态码</label><input id="f-hs" v-model="f.hstatus" inputmode="numeric"></div>
-          <div class="field"><label for="f-hb">响应内容规则</label><input id="f-hb" v-model="f.hbody" class="mono" placeholder="正则，可留空"><small>可选正则。若含括号，第 1 个捕获组会作为数据标识，平滑更新时要求新旧两版一致（如数据库摘要）</small></div>
+          <div class="field"><label for="f-hb">响应内容规则</label><input id="f-hb" v-model="f.hbody" class="mono" placeholder="正则，可留空"><small>可选正则。若含括号，第 1 个捕获组会作为数据标识（如数据库摘要）。</small></div>
         </template>
         <div class="field"><label for="f-hi">间隔 / 超时（秒）</label><div class="row"><input id="f-hi" v-model="f.hinterval" inputmode="numeric" aria-label="间隔"><input id="f-htimeout" v-model="f.htimeout" inputmode="numeric" aria-label="超时"></div></div>
-      </template>
     </details>
 
     <details v-if="!watchOnly" class="card" style="margin-top:16px">
@@ -380,8 +368,14 @@ const vars = '{{port}} {{deploy_id}} {{slot}} {{release_dir}}'
     </details>
 
     <details v-if="!watchOnly" class="card" style="margin-top:16px">
-      <summary><b>平滑更新</b><em>Rollout</em><span class="pill cn">{{ f.up ? '已启用' : '关闭' }}</span><small>{{ f.up ? `等待已有请求完成，最多 ${f.drain_timeout || '—'} 秒` : '先启动新版，检查通过后再切换访问' }}</small></summary>
-      <div class="field"><span>启用</span><label class="check"><input v-model="f.up" type="checkbox" @change="toggleRollout">网站支持同时运行两个版本，并能指定不同的端口</label></div>
+      <summary><b>更新设置</b><em>Updates</em><span class="pill cn">{{ f.up ? '平滑更新' : '重启更新' }}</span><small>保留版本数、必需文件和启动时限</small></summary>
+      <div class="field"><label for="f-kp">保留版本数</label><input id="f-kp" v-model="f.keep" inputmode="numeric"><small>默认保留最近 3 个版本，可填 1 到 50。当前版本和上一版会额外保护。</small></div>
+      <div class="field">
+        <label for="f-required">必需文件</label>
+        <textarea id="f-required" v-model="f.required_files" rows="2" placeholder="static/index.html&#10;templates/main.html" aria-describedby="required-hint"></textarea>
+        <small id="required-hint">可选。每行填写一个相对于版本目录的文件路径，最多 64 个。请确认当前版和回退版本都包含这些文件。</small>
+      </div>
+      <div class="field"><label for="f-sto">新版启动时限（秒）</label><input id="f-sto" v-model="f.start_timeout" inputmode="numeric" required><small>默认 60 秒，可填 1 到 3600。超时仍未通过检查时，{{ f.up ? '保留当前版本' : '自动回退' }}。</small></div>
       <template v-if="f.up">
         <div class="field">
           <span>独立运行</span>
@@ -397,20 +391,10 @@ const vars = '{{port}} {{deploy_id}} {{slot}} {{release_dir}}'
           <small id="drain-hint">默认 30 秒。经常上传或下载大文件时可以调长，最多 3600 秒。请求提前完成就提前退出，超过时限仍可能中断。</small>
           <small>切换和自动切回都使用这个时限。只改等待时间无需重启，从下次更新生效。</small>
         </div>
-        <details class="adv">
-          <summary>高级选项<small>一般不用改</small></summary>
-          <div class="field"><label for="f-s1">内部端口</label><div class="row"><input id="f-s1" v-model="f.slot1" inputmode="numeric" :placeholder="autoSlots[0] || '8081'" aria-label="内部端口 1"><input id="f-s2" v-model="f.slot2" inputmode="numeric" :placeholder="autoSlots[1] || '8082'" aria-label="内部端口 2"></div><small>留空会建议两个相邻的端口。请确保其他程序没有使用它们。</small></div>
-          <div class="field"><label for="f-kp">保留版本数</label><input id="f-kp" v-model="f.keep" inputmode="numeric"><small>可以回退到的旧版本数量</small></div>
-          <div class="field">
-            <label for="f-required">必需文件</label>
-            <textarea id="f-required" v-model="f.required_files" rows="2" placeholder="static/index.html&#10;templates/main.html" aria-describedby="required-hint"></textarea>
-            <small id="required-hint">可选。每行填写一个相对于版本目录的文件路径，最多 64 个。启动、重启、切换和回退都会检查，请确认当前版和回退版本都包含这些文件。</small>
-          </div>
-          <div class="field"><label for="f-sto">新版启动时限（秒）</label><input id="f-sto" v-model="f.start_timeout" inputmode="numeric" required><small>默认 60 秒。到时仍未通过检查，就保留当前版本。可填 1 到 3600。</small></div>
-          <div class="field"><label for="f-bl">不对外的路径</label><textarea id="f-bl" v-model="f.block" rows="2" placeholder="/_lpanel"></textarea><small>以这些开头的路径外部访问会被拒绝，只有面板能访问，每行一个</small></div>
-          <div class="field"><label for="f-asv">有数据标识时追加的参数</label><textarea id="f-asv" v-model="f.args_if_saved" rows="2" placeholder="-deploy-db&#10;{{saved}}"></textarea><small>配合健康检查的“数据标识”使用，防止新版连错数据库。不清楚可以留空</small></div>
-        </details>
+        <div class="field"><label for="f-s1">内部端口</label><div class="row"><input id="f-s1" v-model="f.slot1" inputmode="numeric" :placeholder="autoSlots[0] || '8081'" aria-label="内部端口 1"><input id="f-s2" v-model="f.slot2" inputmode="numeric" :placeholder="autoSlots[1] || '8082'" aria-label="内部端口 2"></div><small>留空会建议两个相邻的端口。请确保其他程序没有使用它们。</small></div>
+        <div class="field"><label for="f-bl">不对外的路径</label><textarea id="f-bl" v-model="f.block" rows="2" placeholder="/_lpanel"></textarea><small>以这些开头的路径外部访问会被拒绝，只有面板能访问，每行一个</small></div>
       </template>
+      <div class="field"><label for="f-asv">有数据标识时追加的参数</label><textarea id="f-asv" v-model="f.args_if_saved" rows="2" placeholder="-deploy-db&#10;{{saved}}"></textarea><small>配合健康检查的“数据标识”使用，防止新版连错数据库。不清楚可以留空</small></div>
     </details>
 
     <Teleport v-if="errorRow" :to="errorRow">

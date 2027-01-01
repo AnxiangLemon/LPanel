@@ -14,14 +14,14 @@
 
 ---
 
-Run one program on your server, then open a browser on your computer or phone to manage the other programs on that machine: keep them running, read their logs and resource usage, start and stop them remotely, and update websites without dropping requests.
+Run one program on your server, then open a browser on your computer or phone to manage the other programs on that machine. Keep them running, read their logs and resource usage, start and stop them remotely, and deploy or roll back versions.
 
 ## Highlights
 
 - **One file per platform.** No Docker, database, Nginx or Node.js needed to run the panel.
 - **Light.** The panel itself uses about 20 MB of memory.
 - **Out of the way.** Restarting, upgrading or crashing the panel never stops the programs it manages.
-- **Zero-downtime website updates.** Start the new version beside the old one, check it, switch traffic, then let the old one finish its requests.
+- **Restart updates by default.** LPanel waits for the old version to exit before starting the new one. If startup or readiness checks fail, it tries to restore the previous version automatically. Sites that can run two copies at once can opt into zero-downtime updates.
 - **Watch-only mode.** For programs managed elsewhere (Redis, for example): see status and logs without the panel ever starting, stopping or reconfiguring them.
 
 > [!NOTE]
@@ -33,7 +33,7 @@ Run one program on your server, then open a browser on your computer or phone to
 - [Quick start: Windows](#quick-start-windows) · [Quick start: Linux](#quick-start-linux)
 - [What's in the folder](#whats-in-the-folder)
 - [Management modes](#management-modes)
-- [Adding a website](#adding-a-website)
+- [Adding a program or website](#adding-a-program-or-website) · [Releases and rollbacks](#releases-and-rollbacks)
 - [Zero-downtime updates](#zero-downtime-updates) · [Using it behind Nginx](#using-it-behind-nginx)
 - [Remote access](#remote-access) · [Upgrading the panel](#upgrading-the-panel)
 - [FAQ](#faq) · [Building from source](#building-from-source) · [Test results](#test-results)
@@ -53,7 +53,7 @@ Get the latest version from [GitHub Releases](https://github.com/AnxiangLemon/LP
 1. Create a folder such as `D:\LPanel` and put `LPanel.exe` in it.
 2. Run `LPanel.exe`. The first run creates `config.toml` in the same folder.
 3. In a browser **on the server itself**, open `http://127.0.0.1:17880` and set an administrator password (at least 6 characters). You can also run `LPanel.exe passwd` on the server.
-4. Click **添加项目** (Add project) and choose a preset: a plain program, a website, a website with zero-downtime updates, or watch an existing program. Leave the working folder empty to use the program's own folder.
+4. Click **添加项目** (Add project). Choose **托管程序** (Managed program) for programs and websites, or **只看不动** (Watch only) to monitor a program managed elsewhere. Leave the working folder empty to use the program's own folder.
 
 To start the panel with Windows, quit the panel if you started it by hand, then run these in PowerShell as administrator:
 
@@ -90,7 +90,7 @@ When changing UID, LPanel supplies a basic `PATH`, the account's `HOME`, `USER` 
 | `projects.toml` | The registered projects. Saving from the web page also keeps a `.bak` |
 | `data/` | Password, sessions, run state and the audit log. Readable only by administrators and the current account |
 | `logs/` | Console output of each project, plus the panel's and gate's own logs |
-| `releases/` | Versions of projects that use zero-downtime updates; the last 3 are kept |
+| `releases/` | Versions of managed programs and websites. The last 3 per project are kept by default |
 | `bin/` | A separate copy of the gate, so upgrading the panel never finds it in use |
 
 Removing a project keeps its program files, logs and uploaded versions.
@@ -109,8 +109,8 @@ A few fixed rules:
 
 - A project you stopped stays stopped after the panel or the server restarts.
 - Select **停止重试** (Stop retrying) in the project list to cancel a pending start. You can also edit or remove a project while it retries. Guard uses the new settings on the next attempt. Switching to Manual or Watch only cancels retries.
-- A failed health check is reported, never acted on.
-- To stop a program, the panel sends Ctrl+C (SIGTERM on Linux) or writes a stop file. You can confirm **强制结束** (Force stop) while waiting for exit, after a timeout or if the notification fails. You can also force a stop directly from the project page. Check the PID first, as unsaved work may be lost. A candidate version that failed its checks or was cancelled before taking traffic is forced to exit 15 seconds after being asked.
+- A failed check during regular operation only raises a warning. During deployment, readiness checks determine whether to accept the new version.
+- To stop a program, the panel sends Ctrl+C (SIGTERM on Linux) or writes a stop file. You can confirm **强制结束** (Force stop) while waiting for exit, after a timeout or if the notification fails. You can also force a stop directly from the project page. Check the PID first, as unsaved work may be lost. During zero-downtime updates only, a candidate that fails its checks or is cancelled before taking traffic is forced to exit 15 seconds after being asked.
 - Guard pauses after three consecutive port conflicts. Automatic retries never terminate the listener. You can free the port or change the settings, then choose **立即重试** (Retry now) or **启动** (Start). **标为已停止** (Mark stopped) only clears the warning.
 - With permission to change projects, you can review the listener’s full executable path, PID and port in the project list or details. If it is safe to interrupt the program, select **结束占用并启动** (End listener and start) and confirm. LPanel verifies the process identity and port again, force-stops only the confirmed process, then starts the project once the port is free. **Unsaved data may be lost.**
 - A change of listener requires a fresh confirmation. LPanel blocks termination and explains why if it cannot verify a unique listener and full path, if the OS lacks the required support (such as `pidfd` on Linux), or if the listener is identified as belonging to the panel, the gate or another project.
@@ -123,14 +123,53 @@ A few fixed rules:
 - Press `Ctrl+S` or `⌘S` inside the project form to save. Validation opens the relevant section and focuses the field that needs attention. When editing a project, **还原修改** (Revert edits) restores the last saved settings.
 - Scroll up in a log to pause following it. Select **回到底部** (Jump to bottom) or focus the log and press `End` to resume. Press `Esc` to leave search results. The **项目记录** (Project history) link on the overview opens the audit log for that project.
 
-## Adding a website
+## Adding a program or website
 
-The website needs its own program to start it. Windows and Linux use the same form; under **添加项目** (Add project) choose one of:
+Under **添加项目** (Add project), choose **托管程序** (Managed program). Enter the executable path, such as `D:\apps\site.exe` on Windows or `/opt/site/site` on Linux. The name is filled in for you and the working folder defaults to the program's folder. Choose **守护** (Guard) or **手动** (Manual), save, then click **启动** (Start).
 
-- **普通网站** (Website) — for programs that can only run once, use a fixed port, or do not need zero-downtime updates yet. Enter the program path and the port it really uses.
-- **网站 · 平滑更新** (Website with zero-downtime updates) — for programs that can run twice at once on different ports. Enter the fixed port visitors use, then choose how the program is told its port. Free that fixed port before switching an existing site over; expect a brief interruption.
+**重启更新** (Restart update) is the default. Keep the program's usual arguments and fixed port. This needs no traffic gate or `{{port}}` placeholder. Programs without a listener can leave the port blank. For a website, enter the actual port and choose HTTP under **健康检查** (Health). Set **检查页面** (Check page) to a readiness path such as `/ready`. LPanel expects HTTP 200 by default and does not follow redirects. A port check alone can pass even if the site returns 503.
 
-For example, enter `D:\apps\site.exe` on Windows or `/opt/site/site` on Linux. The name is filled in for you and the working folder defaults to the program's folder. Click **启动** (Start) when done.
+**Existing projects need no reconfiguration.** Programs and websites keep their management mode, startup settings and health checks. Use the **更新** (Update) page directly. Sites with zero-downtime updates enabled keep that behavior. Watch-only projects remain under external management.
+
+## Releases and rollbacks
+
+1. Open the project's **更新** (Update) page and check the server's OS and architecture. Choose a single program file, ZIP, 7z, `.tar.gz` or `.tgz` (2 GiB per upload, 4 GiB of extracted files), add an optional note and click **上传** (Upload). See [Release files and preflight checks](#release-files-and-preflight-checks) for archive layouts.
+2. Click **切换到这个版本** (Switch to this version) in the version list. Uploading the same file again reuses the existing version. **Uploading alone leaves the running program untouched.**
+3. To roll back, pick an earlier version and click **回退到这个版本** (Roll back to this version). Picking a version while the project is stopped starts it. **Changes to shared configuration and databases survive a rollback.**
+
+### Restart updates (default)
+
+1. Once preflight checks pass, LPanel asks the old version to exit. It waits for that process to exit before starting the new version. **Expect a brief interruption.** Existing connections may drop. The panel and server keep running.
+2. The new version must pass the configured HTTP or TCP check within the startup limit (60 seconds by default). Without a check, LPanel verifies only that the process stays alive. It cannot tell whether the application is ready.
+3. If startup or readiness checks fail, LPanel confirms that the new process has exited, then tries to restart the previous version automatically. If it cannot verify that a process has exited, it pauses and reports the problem without forcing an exit or starting another copy. If the project was stopped before deployment, a failed update restores the previous selection and leaves it stopped.
+
+Until the first switch, LPanel starts the registered executable. On the first update it imports the original program into the version history if available, so you can roll back manually. Only the main program is imported. Keep a complete archive if the original depends on files next to the executable. After a successful switch, starts and restarts use the selected release directory. The original file stays untouched.
+
+In `projects.toml`, omit `[project.update]` or set `enabled = false` for restart updates. Set `enabled = true` only for [zero-downtime updates](#zero-downtime-updates). See the [LPanel setup guide](docs/lpanel-integration.md) (in Chinese).
+
+### Release files and preflight checks
+
+A single file takes the registered program name. Use an unencrypted, single-volume archive with the program at its root or in its only top-level folder. The panel prefers the registered filename and can rename a single candidate automatically. If the archive contains multiple candidates, give the main program its registered name before packaging.
+
+If those locations contain no candidate, LPanel looks in `bin/` or `<top-level folder>/bin/`. It prefers the exact registered filename, then tries the same name with the host platform suffix. For example, a program registered as `app` on Linux x64 can ship as `bin/app-linux-amd64`. In this case **only the contents of `bin/` are imported**. They become the root of the release, so include any required assets inside `bin/`.
+
+LPanel stores and runs each version in `releases/<project ID>/<version ID>/`. All versions use the project's working directory, which defaults to the original program's folder. Programs that read configuration from the working directory share that file. If your program looks for configuration next to the executable, include it in each archive.
+
+By default the panel keeps the 3 most recent versions, including unused uploads, plus the current version, the previous one and any files still in use.
+
+On Linux or in CI, put the program and its assets in `dist/`, then run `tar -czf site.tar.gz -C dist .`. Include regular files and directories only. Links are rejected. Linux preserves execute bits on helper programs. LPanel checks space on the release volume during upload and extraction, when both the archive and the extracted files need space.
+
+**Check the platform before uploading.** The **更新** (Update) page shows Windows or Linux, x64 or ARM64. The panel reads the program header on first import, upload, reuse and switch, and refuses a program built for another OS or a clearly incompatible architecture. Older versions without a recorded platform can still be chosen and are checked before switching. Scripts, 32-bit compatibility layers, runtimes and other dependencies are only proven by actually starting and passing the readiness check.
+
+Before a switch or rollback, the confirmation shows CPU usage, available memory and free disk space. Resource pressure raises a warning. A full release volume, an incompatible program or failed permission checks block deployment. On Linux the check includes the script interpreter or ELF loader. Startup and readiness checks still determine whether the rest of the runtime works.
+
+Under **更新设置** (Update settings), adjust the number of versions to keep and the startup limit. Optionally list one path per line under **必需文件** (Required files), relative to the release directory. The equivalent settings under `[project.update]` are `keep = 3`, `start_timeout = 60` and `required_files = ["static/index.html"]`. Check that the current and fallback versions both have these files.
+
+**Changing Redis instances or databases.** Save the application's new connection settings, click **清除** (Clear) under **更新 → 数据标识** (Update → Data marker), then restart the project or switch versions. Clearing the marker leaves the current process connected and prevents its checks from restoring the marker, even after a panel restart. The next launch omits `args_if_saved`. LPanel records the marker returned by the new process once its check passes and, for a rolling update, the switch succeeds.
+
+## Zero-downtime updates
+
+For sites that can run two copies at once on different ports, set **更新方式** (Update method) to **平滑更新** (Zero-downtime update). Enter the fixed port visitors use, then choose how to pass the program its port. Free the fixed port before switching an existing site over. Expect a brief interruption on first setup.
 
 | How the site is normally started | Choose under **程序端口** (Program port) |
 |---|---|
@@ -138,32 +177,15 @@ For example, enter `D:\apps\site.exe` on Windows or `/opt/site/site` on Linux. T
 | Reads the port from the `PORT` variable | 使用 PORT 环境变量 (the `PORT` variable) |
 | Some other argument or variable | Enter it yourself, e.g. `APP_PORT={{port}}` under the launch settings' environment |
 
-The panel replaces `{{port}}` with the internal port picked for that run. For a public port of 8080 it suggests 8081 and 8082; make sure both are free. The public port of a zero-downtime site accepts only local connections by default; tick **允许其他电脑访问这个端口** (Allow other computers to reach this port) if others must connect to it directly.
+The panel replaces `{{port}}` with the internal port picked for that run. For a public port of 8080 it suggests 8081 and 8082. Make sure both are free. The public port of a zero-downtime site accepts only local connections by default. Tick **允许其他电脑访问这个端口** (Allow other computers to reach this port) if others must connect to it directly.
 
-Both kinds of website are checked by requesting `/` and expecting HTTP 200. If the home page redirects, needs a login or does not reflect readiness, set **检查页面** (Check page) to a readiness path the program offers, such as `/ready`. Redirects are not followed. Other status codes can be set under **健康检查** (Health).
-
-> [!IMPORTANT]
-> **Existing projects keep their check.** A port-only check can pass even while the site answers 503. For an older project with zero-downtime updates, click **改用网页检查** (Use a page check) in its settings, confirm the path and save. A running project applies the change after its next restart; do that when traffic is low.
-
-## Zero-downtime updates
+For older sites that only check the port, click **改用网页检查** (Use a page check) in the project settings, confirm the path and save. Restart a running project during a quiet period to apply that change.
 
 The following guides are in Chinese.
 
 - **Adapting a project with AI?** Give your coding assistant the [standalone AI instructions](docs/AI-INTEGRATION.md). Include the [LPanel setup guide](docs/lpanel-integration.md) if you also want a panel configuration.
 - **Building or reviewing an app?** Use the [application requirements](docs/smooth-update-spec.md) to check port selection, readiness, graceful shutdown and compatibility between versions.
 - **Ready to deploy?** Follow the [LPanel setup guide](docs/lpanel-integration.md) for the web form, a complete `projects.toml` example and first deployment steps.
-
-### Releasing a version
-
-1. Open the project's **更新** (Update) page and check the server's OS and architecture. Choose a single program file, ZIP, 7z, `.tar.gz` or `.tgz` (2 GiB per upload, 4 GiB of extracted files), add an optional note and click **上传** (Upload). A single file takes the registered program name. Use an unencrypted, single-volume archive with the program at its root or in its only top-level folder. The panel prefers the registered filename and can rename a single candidate automatically. If the archive contains multiple candidates, give the main program its registered name before packaging.
-2. When the upload is done, click **切换到这个版本** (Switch to this version) in the version list. Uploading the same file again reuses the existing version. **Uploading alone never switches the running site.**
-3. Follow the switch. To roll back, pick an earlier version and click **回退到这个版本** (Roll back to this version). If the project is stopped, picking a version starts it.
-
-On Linux or in CI, put the program and its assets in `dist/`, then run `tar -czf site.tar.gz -C dist .`. Include regular files and directories only. Links are rejected. Linux preserves execute bits on helper programs. LPanel checks space on the release volume during upload and extraction, when both the archive and the extracted files need space.
-
-Before a switch or rollback, the confirmation shows CPU usage, available memory and free disk space. Resource pressure raises a warning. A full release volume, an incompatible program or failed permission checks block deployment. On Linux the check includes the script interpreter or ELF loader. Startup and readiness checks still determine whether the rest of the runtime works.
-
-Under **平滑更新 → 高级选项 → 必需文件** (Required files), optionally list one path per line relative to the release directory. The equivalent under `[project.update]` is `required_files = ["static/index.html"]`. The list applies to starts, restarts, switches and rollbacks. Check that the current and fallback versions have these files. The first import copies only the main program. For multi-file releases, upload the complete archive and select it before starting.
 
 ### What happens during a switch
 
@@ -176,18 +198,14 @@ The port clients use (for example 8080) is held by the traffic gate, while the p
 
 If a check fails before the switch, the old version keeps serving. If confirmation fails after the switch, the panel tries to send new requests back to the old version while it is still running. If that succeeds, the new version gets time to finish requests it already accepted.
 
-- **Changing Redis instances or databases.** Save the application's new connection settings, click **清除** (Clear) under **更新 → 数据标识** (Update → Data marker), then restart the project or switch versions. Clearing the marker leaves the current process connected and prevents its checks from restoring the marker, even after a panel restart. The next launch omits `args_if_saved`. LPanel records the marker returned by the new process once its check passes and, for a rolling update, the switch succeeds.
-- **Large uploads or downloads:** under **设置 → 平滑更新 → 等待请求完成** (Settings → Rollout → Wait for requests) pick 30 s (default), 2 min or 5 min, or enter 1–3600 s. Both directions of a switch share this limit. A version is asked to exit as soon as its requests finish; longer requests may still be cut off. For slow-starting versions, change **高级选项 → 新版启动时限** (Advanced → Start limit) instead. Neither change needs a restart; both apply from the next update.
-- **Check the platform before uploading.** The **更新** (Update) page shows Windows or Linux, x64 or ARM64. The panel reads the program header on first import, upload, reuse and switch, and refuses a program built for another OS or a clearly incompatible architecture. Older versions without a recorded platform can still be chosen and are checked before switching. Scripts, 32-bit compatibility layers, runtimes and other dependencies are only proven by actually starting and passing the readiness check.
+- **Large uploads or downloads.** Under **设置 → 更新设置 → 等待请求完成** (Settings → Update settings → Wait for requests) pick 30 s (default), 2 min or 5 min, or enter 1–3600 s. Both directions of a switch share this limit. A version is asked to exit as soon as its requests finish. Longer requests may still be cut off. For slow-starting versions, change **新版启动时限** (Start limit). Both settings apply from the next update without a restart.
 - A version waiting to exit holds its internal port; the next update can start once it is gone. If the panel cannot tell where traffic goes, it keeps both processes and pauses releases: check the gate and process permissions, then restart the panel.
-- The panel stores and runs each version in `releases/<project ID>/<version ID>/`. The first automatic import copies only the registered program. After import, you may delete the original executable as long as the selected release is intact. Keep the registered path, filename and working directory. Saving settings, restarting, deploying and rolling back use managed releases. Provide a file at the registered path if changing the program name or disabling rolling updates.
-- All versions use the project's working directory, which defaults to the original program's folder. Programs that read configuration from the working directory share that file. If your program looks for configuration next to the executable, include it in each archive.
-- By default the panel keeps the 3 most recent versions, including unused uploads, plus the current version, the previous one and any files still in use. Rolling back starts the older version without undoing changes to shared configuration or databases.
+- The first automatic import for zero-downtime updates copies only the registered program. For multi-file releases, upload the complete archive and select it before starting. After import, you may delete the original executable as long as the selected release is intact. Keep the registered path, filename and working directory. Provide a file at the registered path if changing the program name or disabling zero-downtime updates.
 - Your site handles its own login state, static-asset compatibility, database migrations and de-duplication of background jobs. Long-lived connections such as WebSockets may drop; the application reconnects and catches up.
 
 ### Running the program independently
 
-Under **设置 → 平滑更新**, enable **同步到原程序路径** (`sync_exe = true`, off by default). Saving settings leaves the original file alone.
+Only projects using zero-downtime updates can sync the main program back to the original path. Under **设置 → 更新设置** (Settings → Update settings), enable **同步到原程序路径** (`sync_exe = true`, off by default). Saving settings leaves the original file alone.
 
 - **Sync now**. On the **更新** page, find **原程序同步**, click **立即同步当前版本** and confirm the version and destination. This replaces or recreates the original program with the version serving traffic, even if newer uploads exist. It requires permission to change the project. Wait for any startup or switch to finish. No new upload, deployment or restart is needed.
 - **Automatic sync**. Each successful switch or rollback copies the program to the original path. If you select another version while stopped, copying waits until the version passes its checks and receives traffic. Importing the original program, uploading a file or restarting the project leaves the original path alone.
@@ -220,7 +238,7 @@ start_timeout = 60
 drain_timeout = 30
 ```
 
-If the program reads an environment variable, replace the `args` line with `env = { PORT = "{{port}}" }`. Always write `[project.health]` explicitly when editing by hand; without it, releases only check the port. Response-body checks, stop files and data markers can be set in the web form under **健康检查** (Health), **停止方式** (Stop) and **平滑更新** (Rollout).
+If the program reads an environment variable, replace the `args` line with `env = { PORT = "{{port}}" }`. When configuring zero-downtime updates by hand, include `[project.health]` explicitly. Without it, releases only check the port. Response-body checks, stop files and data markers can be set in the web form under **健康检查设置** (Health settings), **停止方式** (Stop) and **更新设置** (Update settings).
 
 ### Using it behind Nginx
 

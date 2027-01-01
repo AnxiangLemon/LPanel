@@ -1,5 +1,5 @@
-// LPanel keeps programs running, shows their logs and replaces them without
-// dropping requests. One executable holds the panel, the gate and the tools.
+// LPanel supervises programs and deploys releases by restart or an optional
+// HTTP traffic switch. One executable holds the panel, the gate and the tools.
 package main
 
 import (

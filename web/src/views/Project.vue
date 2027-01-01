@@ -2,6 +2,7 @@
 import { computed } from 'vue'
 import { snap, session, usePanelClock } from '../state'
 import { modeName, modeTone, projectProblem, status } from '../fmt'
+import { supportsReleases } from '../projectControls'
 import Badge from '../parts/Badge.vue'
 import PortConflict from '../parts/PortConflict.vue'
 import ProjectActions from '../parts/ProjectActions.vue'
@@ -17,7 +18,7 @@ const problem = computed(() => v.value && projectProblem(v.value, now.value))
 const tabs = computed(() => [
   ['overview', '概况'],
   ['logs', '日志'],
-  ...(v.value?.updates ? [['update', '更新']] : []),
+  ...(supportsReleases(v.value) ? [['update', '更新']] : []),
   ['settings', session.value?.can_change ? '编辑设置' : '设置'],
 ])
 const selected = computed(() => tabs.value.some(([key]) => key === props.tab) ? props.tab : 'overview')
@@ -62,7 +63,7 @@ const sub = computed(() => {
         <ProjectActions v-if="v.mode !== 'watch' || (session?.can_change && selected !== 'settings')" :v="v" :settings="selected === 'settings'" />
       </div>
     </section>
-    <div v-if="v.pending" class="note warn" style="margin:16px 0 0">设置已修改，下次启动或重启后生效。</div>
+    <div v-if="v.pending" class="note warn" style="margin:16px 0 0">{{ selected === 'update' ? '启动设置尚未生效，请先重启项目再切换版本。' : '设置已修改，下次启动或重启后生效。' }}</div>
     <div v-if="problem" class="note warn" style="margin:16px 0 0">
       <div style="flex:1">
         {{ problem }}

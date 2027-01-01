@@ -1,17 +1,30 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { canSyncCurrent, deployMessage, killTarget, portConfirmation, portResolution, projectControls, sameDeployment, samePortTarget, stillConfirmed, stopConfirmation } from '../src/projectControls.ts'
+import { canSyncCurrent, deployMessage, killMessage, killTarget, portConfirmation, portResolution, projectControls, sameDeployment, samePortTarget, stillConfirmed, stopConfirmation, supportsReleases } from '../src/projectControls.ts'
 import { needsAttention, projectProblem, status } from '../src/fmt.ts'
 
 const retry = { mode: 'guard', phase: 'backoff', failures: 5, retry_at: 13000, reason: '端口 9337 已被其他程序占用，进程号 9792', health: {} }
 const running = { mode: 'guard', phase: 'running', pid: 42, started: 1000, health: {} }
 
+test('manual and guarded projects can deploy with either strategy, watch-only projects cannot', () => {
+  assert.equal(supportsReleases(undefined), false)
+  for (const mode of ['manual', 'guard', 'watch']) {
+    for (const updates of [undefined, false, true]) {
+      const v = { ...running, mode, updates }
+      assert.equal(supportsReleases(v), mode !== 'watch')
+      assert.equal(sameDeployment(v, v), mode !== 'watch')
+      assert.equal(sameDeployment({ ...v, updates: !updates }, v), false)
+      assert.equal(sameDeployment({ ...v, mode: 'watch' }, v), false)
+    }
+  }
+})
+
 test('a deployment check and its confirmation apply to the same project and process only', () => {
   const v = { ...running, id: 'site', updates: true, release: 'r1', releases_rev: 2 }
   assert.equal(sameDeployment({ ...v, cpu: 15 }, v), true)
   for (const change of [
-    { id: 'other' }, { updates: false }, { release: 'r2' }, { releases_rev: 3 }, { pid: 43 },
-    { started: 2000 }, { phase: 'stopping' }, { port: 9090 }, { pending: true }, { exe_sync: { status: 'pending' } },
+    { id: 'other' }, { mode: 'manual' }, { updates: false }, { health_type: 'tcp' }, { release: 'r2' }, { releases_rev: 3 }, { pid: 43 },
+    { started: 2000 }, { phase: 'stopping' }, { port: 9090 }, { retry_at: 13000 }, { pending: true }, { exe_sync: { status: 'pending' } },
   ]) assert.equal(sameDeployment({ ...v, ...change }, v), false, JSON.stringify(change))
   const stopped = { ...v, phase: 'stopped', pid: undefined, started: undefined }
   assert.equal(sameDeployment(stopped, stopped), true)
@@ -20,13 +33,19 @@ test('a deployment check and its confirmation apply to the same project and proc
 
 test('deployment message keeps switch and rollback details alongside preflight results', () => {
   const empty = { summary: '', warnings: null }
-  assert.equal(deployMessage({}, false, empty), '项目没有运行，会直接用这个版本启动。')
+  assert.match(deployMessage({}, false, empty), /没有运行.*启动.*失败.*停止/)
+  assert.match(deployMessage(retry, false, empty), /等待重试.*失败.*启动原版本/)
   const check = { summary: 'CPU 80%', warnings: ['内存偏低', '磁盘偏低'] }
-  const msg = deployMessage({ ...running, exe_sync: {} }, true, check)
+  const msg = deployMessage({ ...running, updates: true, exe_sync: {} }, true, check)
   assert.match(msg, /CPU 80%\n• 内存偏低\n• 磁盘偏低\n\n/)
   assert.match(msg, /WebSocket/)
   assert.match(msg, /数据库/)
   assert.match(msg, /主程序同步/)
+  const restart = deployMessage({ ...running, updates: false }, true, check)
+  assert.match(restart, /CPU 80%/)
+  assert.match(restart, /短暂中断.*失败.*自动回退/)
+  assert.match(restart, /数据库/)
+  assert.doesNotMatch(restart, /WebSocket|流量|同步/)
 })
 
 test('manual sync requires permission and the exact serving version and process confirmed', () => {
@@ -198,6 +217,12 @@ test('starting and dependency waits use stop instead of cancelling a rollout or 
   assert.equal(projectControls(updating).cancel, true)
   assert.equal(projectControls(updating).stop, '')
   assert.equal(killTarget(updating), undefined)
+  const restart = { ...updating, phase: 'starting', update: { status: 'running' }, task: { name: '回退到 v1', cancel: false } }
+  assert.equal(status(restart).text, '正在更新')
+  assert.equal(projectControls(restart).stop, '')
+  assert.equal(projectControls({ ...restart, waiting_child: true }).stop, '')
+  assert.equal(projectControls(restart).cancel, false)
+  assert.equal(projectControls({ ...restart, task: { ...restart.task, cancel: true } }).cancel, true)
 })
 
 test('running instances can stop or restart, and failed stops keep the cause and force action', () => {
@@ -223,6 +248,20 @@ test('only an explicitly interruptible stop can escalate against its confirmed i
   for (const change of [{ mode: 'watch' }, { phase: 'unknown' }, { phase: 'starting' }, { pid: undefined }, { started: undefined }]) {
     assert.equal(killTarget({ ...v, ...change }), undefined)
   }
+})
+
+test('ending a failed candidate continues rollback and preserves the data loss warning', () => {
+  const v = { ...running, phase: 'stopping', task: { name: '更新到 v2', can_kill: true },
+    update: { status: 'running', message: '新版仍在运行，退出后将自动回退' } }
+  assert.equal(needsAttention(v), true)
+  assert.equal(status(v).text, '正在停止')
+  assert.equal(projectProblem(v, 1000), v.update.message)
+  assert.equal(projectControls(v).kill, true)
+  const text = killMessage(v, killTarget(v).pid)
+  assert.match(text, /42.*数据可能丢失。\n.*继续自动回退/)
+  assert.doesNotMatch(text, /不会自动重启/)
+  assert.match(killMessage({ ...v, update: undefined }, 42), /不会自动重启/)
+  assert.doesNotMatch(killMessage(v, 41, true), /回退|重启/)
 })
 
 test('watch-only, uncertain and unconfirmed stopping projects cannot be started, stopped or killed', () => {

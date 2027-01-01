@@ -104,6 +104,7 @@ func (m *Manager) Close() {
 		u.mu.Lock()
 		u.unschedule()
 		u.mu.Unlock()
+		u.restartWG.Wait()
 		u.copyWG.Wait()
 	}
 }
@@ -266,13 +267,20 @@ func (m *Manager) Project(id string) (config.Project, error) {
 	return u.cfg, nil
 }
 
-// A selected release provides the program after import. A different basename
-// clears that selection in configure, so it still needs a new source file.
+// Use exactly the same selection rules when checking the source file and
+// saving the edit. Changing a direct program path explicitly picks a new file.
+func (u *unit) changesProgram(p config.Project) bool {
+	return filepath.Base(p.Exe) != filepath.Base(u.cfg.Exe) || u.st.DirectRelease && p.Exe != u.cfg.Exe
+}
+
 func (u *unit) hasManagedProgram(p config.Project) bool {
 	u.mu.Lock()
-	id, exe := u.st.Release, u.cfg.Exe
+	id := u.st.Release
+	if u.changesProgram(p) || !p.Update.Enabled && !u.st.DirectRelease {
+		id = ""
+	}
 	u.mu.Unlock()
-	if id == "" || filepath.Base(exe) != filepath.Base(p.Exe) {
+	if id == "" {
 		return false
 	}
 	if _, err := u.release(id); err != nil {
@@ -310,7 +318,7 @@ func (m *Manager) Put(p config.Project, who store.Actor) (string, error) {
 		}
 	}
 	if p.Mode != config.Watch {
-		if u == nil || !p.Update.Enabled || !u.hasManagedProgram(p) {
+		if u == nil || !u.hasManagedProgram(p) {
 			if st, err := os.Stat(p.Exe); err != nil || st.IsDir() {
 				return "", fmt.Errorf("找不到可执行文件：%s", p.Exe)
 			}
@@ -512,9 +520,9 @@ func (m *Manager) UploadSized(id string, who store.Actor, in io.Reader, name, la
 	}
 	u.mu.Lock()
 	cfg, busy := u.cfg, u.uploading
-	if !cfg.Update.Enabled {
+	if cfg.Mode == config.Watch || u.removed {
 		u.mu.Unlock()
-		return Release{}, errors.New("这个项目没有启用平滑更新")
+		return Release{}, errors.New("仅托管项目可以上传版本")
 	}
 	if !busy {
 		u.uploading = true

@@ -106,7 +106,7 @@ func (u *unit) viewLocked() View {
 		RetryAt: ms(u.retryAt), Failures: u.failures, PortConflict: u.conflicts > 0 && (u.phase == Backoff || u.phase == Failed),
 		HealthType: c.Health.Type, Health: u.health, WaitingChild: u.awaitingChild(),
 		Overdue: u.overdue, Pending: u.pending(), AutoStart: c.AutoStart, Updates: c.Update.Enabled,
-		Routed: u.routed, Release: u.st.Release, Saved: u.st.Saved,
+		Routed: u.routed, Release: u.selectedRelease(), Saved: u.st.Saved,
 		MarkCleared: u.st.Cur != nil && u.st.Cur.MarkCleared,
 	}
 	if c.Mode == config.Watch && v.HealthType == "" {
@@ -116,7 +116,7 @@ func (u *unit) viewLocked() View {
 		v.Conflict = &ConflictView{Port: x.port, PID: x.owner.PID, Exe: x.owner.Exe, Token: x.token, Blocked: x.blocked}
 	}
 	if t := u.task; t != nil && !t.quiet {
-		v.Task = &TaskView{Name: t.name, User: t.who.User, Began: ms(t.began), Cancel: t.can, Retry: t.retry, CanKill: t.force != nil}
+		v.Task = &TaskView{Name: t.name, User: t.who.User, Began: ms(t.began), Cancel: t.can, Retry: t.retry, CanKill: t.force != nil || t.waitingExit}
 	}
 	if p := u.proc; p != nil {
 		v.PID, v.Exe, v.Started = p.PID, p.Exe, ms(p.StartedAt)
@@ -125,6 +125,15 @@ func (u *unit) viewLocked() View {
 			cpu, mem := u.usage.CPU, u.usage.Mem
 			v.CPU, v.Mem = &cpu, &mem
 		}
+	}
+	if c.Mode == config.Watch {
+		return v
+	}
+	v.ReleasesRev = u.releasesRev.Load()
+	v.Label = u.label(v.Release)
+	if u.update != nil {
+		up := *u.update
+		v.Update = &up
 	}
 	if !c.Update.Enabled {
 		return v
@@ -135,12 +144,6 @@ func (u *unit) viewLocked() View {
 		if s := u.currentSync(); s != nil {
 			v.ExeSync.Status, v.ExeSync.Message, v.ExeSync.Manual = s.Status, s.Message, s.Manual
 		}
-	}
-	v.ReleasesRev = u.releasesRev.Load()
-	v.Label = u.label(u.st.Release)
-	if u.update != nil {
-		up := *u.update
-		v.Update = &up
 	}
 	v.OldOverdue = u.oldState == "overdue"
 	if u.st.Old != nil && u.oldLoad.Target == u.st.Old.target() {

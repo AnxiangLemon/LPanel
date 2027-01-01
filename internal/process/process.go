@@ -54,6 +54,8 @@ type Proc struct {
 // Done is closed when the program exits.
 func (p *Proc) Done() <-chan struct{} { return p.done }
 
+func (p *Proc) HasLiveChildren() bool { return len(p.LiveChildren()) != 0 }
+
 func (p *Proc) Exited() bool {
 	select {
 	case <-p.done:

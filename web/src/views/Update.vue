@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { ApiError, call, get, post, q, upload, type Preflight, type Project, type Release, type View } from '../api'
 import { bytes, platformName, time } from '../fmt'
 import { canSyncCurrent, deployMessage, sameDeployment } from '../projectControls'
@@ -37,7 +37,7 @@ async function load() {
 }
 load()
 // Watch individual values. Every status snapshot replaces the whole view.
-watch([() => props.v.release, () => props.v.releases_rev, () => props.v.update?.status,
+watch([() => props.v.updates, () => props.v.release, () => props.v.releases_rev, () => props.v.update?.status,
   () => props.v.slots?.map(s => s.state).join(), offline], () => {
   if (!offline.value) load()
 })
@@ -133,9 +133,9 @@ const canForget = computed(() => !busy.value && !!session.value?.can_change && !
   !props.v.task && props.v.phase !== 'unknown')
 const canSync = computed(() => !busy.value && canSyncCurrent(props.v, session.value?.can_change))
 const autoRetry = computed(() => props.v.exe_sync?.status === 'failed' && !props.v.exe_sync.manual)
-const canRetrySync = computed(() => !!session.value?.can_change && autoRetry.value &&
+const canRetrySync = computed(() => props.v.updates && !!session.value?.can_change && autoRetry.value &&
   !!props.v.release && props.v.phase !== 'unknown' && !busy.value)
-const cannotDeploy = computed(() => busy.value || !!props.v.task || !!draining.value || props.v.old_overdue ||
+const cannotDeploy = computed(() => busy.value || props.v.pending || !!props.v.task || !!draining.value || props.v.old_overdue ||
   props.v.waiting_child || props.v.phase === 'unknown')
 
 function unchanged(r: Release) {
@@ -178,7 +178,7 @@ async function deploy(r: Release) {
   }
   const back = rollback(r)
   if (!(await confirm(`${back ? '回退' : '更新'}到 ${r.label}？`, deployMessage(selected, back, report), back ? '回退' : '开始更新'))) return
-  await submit('deploy-' + r.id, valid(), () => post(path + 'deploy'), `已请求${back ? '回退' : '切换'}到 ${r.label}`)
+  await submit('deploy-' + r.id, valid(), () => post(path + 'deploy'), `已请求${back ? '回退' : '更新'}到 ${r.label}`)
 }
 
 async function retrySync() {
@@ -260,25 +260,25 @@ function draw() {
   const slots = (props.v.slots || []).map((s, i) => line(link(g, r('s' + i)), s.state === 'live'))
   wires.value = `<g fill="none">${line(link(a, g), live.value >= 0)}${slots.join('')}</g>`
 }
-let ro: ResizeObserver | undefined
-onMounted(() => {
-  ro = new ResizeObserver(draw)
-  if (flow.value) ro.observe(flow.value)
-})
-onBeforeUnmount(() => ro?.disconnect())
+watch(flow, (element, _, onCleanup) => {
+  if (!element) return
+  const ro = new ResizeObserver(draw)
+  ro.observe(element)
+  onCleanup(() => ro.disconnect())
+}, { flush: 'post' })
 watch(() => props.v.slots?.map(s => s.state).join(), () => nextTick(draw))
 </script>
 
 <template>
-  <div v-if="v.old_overdue" class="note bad head">
+  <div v-if="v.updates && v.old_overdue" class="note bad head">
     <span>版本“{{ draining?.label || draining?.port }}”没有按时退出{{ v.old_inflight ? `（还有 ${v.old_inflight} 个请求）` : '' }}。可以继续等待，强制结束可能中断请求。</span>
     <button class="danger push" :disabled="offline || A.pending(v) || !draining?.pid || v.phase === 'unknown'" @click="A.kill(v, true)">强制结束待退出版本</button>
   </div>
-  <div v-else-if="draining" class="note off" role="status">正在等待版本“{{ draining.label || draining.port }}”退出{{ v.old_inflight ? `，还有 ${v.old_inflight} 个 HTTP 请求正在处理` : '' }}。退出后可再次更新。</div>
-  <div v-if="v.health_type !== 'http'" class="note warn">当前只检查端口能否连接，即使网站返回错误也可能通过。可在项目设置中改用网页检查。</div>
-  <div v-if="v.pid && !v.routed && !v.task" class="note warn">当前版本还没有接入流量入口，面板会在下一次检查通过后接入。</div>
+  <div v-else-if="v.updates && draining" class="note off" role="status">正在等待版本“{{ draining.label || draining.port }}”退出{{ v.old_inflight ? `，还有 ${v.old_inflight} 个 HTTP 请求正在处理` : '' }}。退出后可再次更新。</div>
+  <div v-if="v.updates && v.health_type !== 'http'" class="note warn">当前只检查端口能否连接，即使网站返回错误也可能通过。可在项目设置中改用网页检查。</div>
+  <div v-if="v.updates && v.pid && !v.routed && !v.task && !v.pending" class="note warn">当前版本还没有接入流量入口，面板会在下一次检查通过后接入。</div>
 
-  <section class="card">
+  <section v-if="v.updates" class="card">
     <div class="card-head">
       <p class="eyebrow">流量路径<em>Traffic</em></p>
       <span v-if="live >= 0" class="pill gold push">Live · {{ v.slots![live].port }}</span>
@@ -296,24 +296,26 @@ watch(() => props.v.slots?.map(s => s.state).join(), () => nextTick(draw))
     </div>
   </section>
 
-  <div class="two" style="margin-top:18px">
+  <div class="two" :style="{ marginTop: v.updates ? '18px' : undefined }">
     <section class="card pad">
       <template v-if="v.update">
         <div class="head">
           <div>
-            <p class="eyebrow">最近一次更新<em>Rollout</em></p>
-            <h2 style="margin-top:4px">{{ v.update.status === 'running' ? `正在更新到 ${v.update.label}` : v.update.status === 'done' ? `已切换到 ${v.update.label}` : `更新到 ${v.update.label} 失败` }}</h2>
+            <p class="eyebrow">最近一次更新<em>Update</em></p>
+            <h2 v-if="updating && v.update.message" style="margin-top:4px">正在恢复更新前的状态</h2>
+            <h2 v-else style="margin-top:4px">{{ updating ? `正在更新到 ${v.update.label}` : v.update.status === 'done' ? `已切换到 ${v.update.label}` : `更新到 ${v.update.label} 失败` }}</h2>
           </div>
           <button v-if="v.update.status === 'running' && v.task?.cancel" class="push" :disabled="offline || A.pending(v)" @click="A.cancel(v)">取消</button>
         </div>
         <ol class="steps">
           <li v-for="(t, i) in v.update.steps" :key="i" :class="stepClass(i)">{{ t }}</li>
         </ol>
-        <p v-if="v.update.message" class="note bad" style="margin:14px 0 0">{{ v.update.message }}</p>
+        <p v-if="v.update.message && !updating" class="note bad" role="status" style="margin:14px 0 0">{{ v.update.message }}</p>
       </template>
       <template v-else>
-        <p class="eyebrow">更新方式<em>Rollout</em></p>
-        <p class="s" style="margin-top:10px">新版连续 3 次通过检查后才接收新请求。如果切换后的复核失败，面板会尝试切回原版本。</p>
+        <p class="eyebrow">{{ v.updates ? '平滑更新' : '重启更新' }}<em>Update</em></p>
+        <p v-if="v.updates" class="s" style="margin-top:10px">新版连续 3 次通过检查后才接收新请求。切换后复核失败时自动回退。</p>
+        <p v-else class="s" style="margin-top:10px">上传不会影响当前程序。选好版本并确认后，面板会先停止旧版，再启动新版。新版启动或检查失败时自动回退。</p>
       </template>
       <form v-if="session?.can_change" class="drop" :inert="A.pending(v)" :class="{ over: over && !uploading }" @submit.prevent="send"
         @dragover.prevent="over = !!$event.dataTransfer?.types.includes('Files')" @dragleave.self="over = false" @drop="drop">
@@ -326,7 +328,7 @@ watch(() => props.v.slots?.map(s => s.state).join(), () => nextTick(draw))
           <button v-if="file && !uploading" type="button" class="sm" @click="clearFile">清空选择</button>
         </div>
         <small id="up-hint">支持单个程序文件、{{ archiveFormats }}，最大 2 GB。压缩包请勿加密或分卷。上传后请在版本列表里切换。<br>
-          单文件自动改为登记名。压缩包根目录或唯一顶层文件夹内优先使用同名程序，只有一个可识别的主程序时也可自动改名。</small>
+          单文件自动改为登记名。压缩包根目录或唯一顶层文件夹内优先使用同名程序，只有一个可识别的主程序时也可自动改名。该层没有主程序时，会在 bin/ 中匹配登记名或带当前平台后缀的文件名，仅导入 bin/ 里的内容。</small>
         <p v-if="uploadError" class="note bad" role="alert">{{ uploadError }}</p>
         <input v-model="label" :disabled="uploading" placeholder="版本说明，例如 v1.0.17（可不填）" aria-label="版本说明">
         <div v-if="uploading" class="progress" role="progressbar" aria-label="上传进度" :aria-valuenow="Math.round(progress * 100)"><i :style="{ width: progress * 100 + '%' }"></i></div>
@@ -338,12 +340,24 @@ watch(() => props.v.slots?.map(s => s.state).join(), () => nextTick(draw))
       <p v-else class="note off" style="margin:18px 0 0">上传新版本需要在服务器本机操作，或在 config.toml 中开启 allow_remote_changes。下面已上传的版本可以远程切换。</p>
     </section>
     <section class="card pad">
-      <p class="eyebrow">对使用者的影响<em>Impact</em></p>
+      <div class="head">
+        <p class="eyebrow">对使用者的影响<em>Impact</em></p>
+        <span class="pill cn push">{{ v.updates ? '平滑更新' : '重启更新' }}</span>
+      </div>
       <dl>
-        <dt>HTTP 请求</dt><dd>切换和切回时都等待已有请求完成{{ v.drain_timeout ? `，下次更新最多等 ${v.drain_timeout} 秒` : '' }}。超时仍可能中断。</dd>
-        <dt>WebSocket</dt><dd>程序退出时连接可能断开，需客户端重连</dd>
+        <template v-if="v.updates">
+          <dt>HTTP 请求</dt><dd>切换和切回时都等待已有请求完成{{ v.drain_timeout ? `，下次更新最多等 ${v.drain_timeout} 秒` : '' }}。超时仍可能中断。</dd>
+          <dt>WebSocket</dt><dd>程序退出时连接可能断开，需客户端重连</dd>
+        </template>
+        <template v-else>
+          <dt>服务中断</dt><dd>更新和回退都会短暂中断服务，已有连接可能断开。</dd>
+          <dt>新版检查</dt>
+          <dd>{{ v.health_type === 'http' ? '按项目的 HTTP 健康检查验证响应。' : v.health_type === 'tcp' ? '按项目的 TCP 健康检查验证端口。' : '仅检查进程能否持续运行。网站建议开启 HTTP 健康检查。' }}</dd>
+          <dt>失败回退</dt><dd>启动或检查失败时自动回退并尝试重启旧版。更新前已停止的项目会恢复停止状态。</dd>
+          <dt>启动位置</dt><dd>首次更新前使用原程序。更新成功后从版本目录启动，工作目录保持不变。</dd>
+        </template>
         <dt>其他服务</dt><dd>不重启、不改配置（如 Redis）</dd>
-        <template v-if="v.exe_sync">
+        <template v-if="v.updates && v.exe_sync">
           <dt>原程序同步</dt>
           <dd role="status">
             <div class="head">
@@ -403,7 +417,7 @@ watch(() => props.v.slots?.map(s => s.state).join(), () => nextTick(draw))
             </div>
           </td>
         </tr>
-        <tr v-if="!releases.length"><td colspan="5" class="wide s">还没有版本。第一次启动时会自动导入当前程序作为第一个版本。</td></tr>
+        <tr v-if="!releases.length"><td colspan="5" class="wide s">还没有版本。{{ v.updates ? '第一次启动时会自动导入当前程序作为第一个版本。' : '上传后可在这里切换和回退版本。首次更新时会将可用的原主程序保存为历史版本。' }}</td></tr>
       </tbody>
     </table>
   </section>

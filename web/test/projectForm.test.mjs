@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { errorField, preset, projectFields, projectForSave, readProject, rolloutSeconds, shouldConfirmExeSync, suggestedSlots, withWebsitePort } from '../src/projectForm.ts'
+import { errorField, projectFields, projectForSave, readProject, rolloutSeconds, shouldConfirmExeSync, suggestedSlots, withWebsitePort } from '../src/projectForm.ts'
 
 test('rollout timers accept custom durations without truncating partial values', () => {
   for (const s of ['1', '90', '3600']) assert.equal(rolloutSeconds(s, '等待时间'), Number(s))
@@ -9,11 +9,21 @@ test('rollout timers accept custom durations without truncating partial values',
   }
 })
 
-test('both website presets check pages, not just open sockets', () => {
-  assert.deepEqual(preset('rollout'), { mode: 'guard', htype: 'http', up: true })
-  assert.deepEqual(preset('web'), { mode: 'guard', htype: 'http', up: false })
-  assert.deepEqual(preset('plain'), { mode: 'guard', htype: '', up: false })
-  assert.deepEqual(preset('watch'), { mode: 'watch', htype: '', up: false })
+test('managed programs use restart updates by default, with or without a website', () => {
+  const f = { ...projectFields(), name: 'demo', exe: '/opt/demo' }
+  const p = projectForSave(f)
+  assert.equal(p.mode, 'guard')
+  assert.equal(p.port, 0)
+  assert.equal(p.health.type, '')
+  assert.deepEqual(p.update, { enabled: false, public: false, block: null, slots: null, keep: 3, start_timeout: 60, drain_timeout: 0 })
+  for (const htype of ['http', 'tcp']) {
+    const site = projectForSave({ ...f, mode: 'manual', htype, port: '8080', args: '--port=8080', env: 'PORT=8080' })
+    assert.deepEqual(site.update, p.update)
+    assert.equal(site.health.type, htype)
+    assert.deepEqual(site.args, ['--port=8080'])
+    assert.deepEqual(site.env, { PORT: '8080' })
+    assert.deepEqual(projectForSave(projectFields(site), site), site)
+  }
 })
 
 test('suggests two distinct internal ports even at the upper boundary', () => {
@@ -33,7 +43,7 @@ test('port shortcuts keep unrelated settings and never duplicate or overwrite th
   assert.equal(env.PORT, undefined)
   const custom = { APP_PORT: '{{port}}' }
   assert.deepEqual(withWebsitePort('custom', args, custom), { args, env: custom })
-  assert.throws(() => withWebsitePort('', [], {}), /请选择|选择网站/)
+  assert.throws(() => withWebsitePort('', [], {}), /选择程序/)
   assert.throws(() => withWebsitePort('arg', ['--port=3000'], {}), /固定端口/)
   assert.throws(() => withWebsitePort('env', [], { Port: '3000' }), /固定端口/)
 })
@@ -105,8 +115,24 @@ test('editing one project setting preserves legacy launch values and inactive se
   assert.deepEqual(edited.env, legacy.env)
 
   const plain = { ...legacy, args: null, env: null, update: { ...legacy.update, enabled: false, slots: null, keep: 0 } }
-  const fields = { ...projectFields(plain), auto_start: true, keep: 'invalid', slot1: '8083x', hstatus: '200x' }
+  const fields = { ...projectFields(plain), auto_start: true, drain_timeout: 'invalid', slot1: '8083x', hstatus: '200x' }
   assert.deepEqual(readProject(fields, plain), { ...plain, auto_start: true })
+})
+
+test('old managed projects keep legacy defaults and can configure restart checks without enabling rollout', () => {
+  const p = { ...legacy, mode: 'manual', args: null, update: { ...legacy.update, enabled: false, keep: 0, start_timeout: 0 } }
+  const f = projectFields(p)
+  assert.equal(f.up, false)
+  assert.equal(f.keep, '3')
+  assert.equal(f.start_timeout, '60')
+  assert.deepEqual(projectForSave(f, p), p)
+  const edited = projectForSave({ ...f, keep: '7', start_timeout: '90', required_files: 'static/app.js' }, p)
+  assert.deepEqual(edited.update, { ...p.update, keep: 7, start_timeout: 90, required_files: ['static/app.js'] })
+  assert.deepEqual(projectForSave({ ...projectFields(edited), required_files: '' }, edited).update, { ...p.update, keep: 7, start_timeout: 90 })
+  for (const [changes, field] of [[{ keep: '51' }, 'f-kp'], [{ start_timeout: '0' }, 'f-sto']]) {
+    assert.throws(() => projectForSave({ ...f, ...changes }, p), e => errorField(e) === field)
+  }
+  assert.equal(projectForSave({ ...f, mode: 'watch', keep: 'invalid', start_timeout: 'invalid' }, p).update.enabled, false)
 })
 
 test('leaves a legacy HTTP check intact and validates a new or edited status', () => {
@@ -131,7 +157,7 @@ test('enabling a website shortcut preserves nulls and multiline values on the ne
 })
 
 test('rejects partial numbers and preserves blank defaults for optional settings', () => {
-  const f = { ...projectFields(), ...preset('rollout'), port: '8080' }
+  const f = { ...projectFields(), htype: 'http', up: true, port: '8080' }
   for (const [field, input] of Object.entries({
     port: '80x', slot1: '8083x', slot2: '65536', keep: '1.5', hinterval: '1e2', htimeout: '2s', stop_timeout: '-3', hstatus: '200x',
   })) assert.throws(() => readProject({ ...f, [field]: input }), /请填写|状态码/)
@@ -145,7 +171,7 @@ test('rejects partial numbers and preserves blank defaults for optional settings
 })
 
 test('save errors identify the input, including nested or paired fields', () => {
-  const f = { ...projectFields(), ...preset('rollout'), name: 'Site', exe: '/app/site', port: '8080', portMethod: 'arg' }
+  const f = { ...projectFields(), htype: 'http', up: true, name: 'Site', exe: '/app/site', port: '8080', portMethod: 'arg' }
   for (const [changes, field] of [
     [{ name: ' ' }, 'f-name'], [{ exe: ' ' }, 'f-exe'], [{ port: '' }, 'f-port'], [{ port: '1b' }, 'f-port'],
     [{ portMethod: '' }, 'port-arg'], [{ portMethod: 'custom' }, 'f-args'], [{ env: 'PORT=8080' }, 'f-env'],
@@ -168,7 +194,7 @@ test('save errors identify the input, including nested or paired fields', () => 
 })
 
 test('save respects inactive fields, health address overrides and existing launch values', () => {
-  const watch = { ...projectFields(), ...preset('watch'), name: 'db', env: 'invalid', stop_method: 'file', up: true }
+  const watch = { ...projectFields(), mode: 'watch', name: 'db', env: 'invalid', stop_method: 'file', up: true }
   assert.throws(() => projectForSave(watch), e => errorField(e) === 'f-port')
   const p = projectForSave({ ...watch, haddr: '127.0.0.1:8888', htype: 'tcp' })
   assert.equal(p.update.enabled, false)

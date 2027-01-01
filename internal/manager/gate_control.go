@@ -244,7 +244,7 @@ func sameContext(ctx context.Context, a, b string) bool {
 func (m *Manager) RestartGate(who store.Actor) error {
 	for _, u := range m.all() {
 		u.mu.Lock()
-		busy := u.update.switching() || u.retiring() || u.st.Next != nil
+		busy := u.cfg.Update.Enabled && u.update.switching() || u.retiring() || u.st.Next != nil
 		u.mu.Unlock()
 		if busy {
 			return errors.New("有项目正在更新，请稍后再试")

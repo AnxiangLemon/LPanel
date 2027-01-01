@@ -1,6 +1,6 @@
 import { reactive } from 'vue'
 import { call, post, type View } from './api'
-import { killTarget, portConfirmation, portResolution, projectControls, samePortTarget, stillConfirmed, stopConfirmation } from './projectControls'
+import { killMessage, killTarget, portConfirmation, portResolution, projectControls, samePortTarget, stillConfirmed, stopConfirmation } from './projectControls'
 import { act, confirm, draftForRemoval, offline, route, say, session, snap } from './state'
 
 const path = (v: View) => `projects/${encodeURIComponent(v.id)}`
@@ -45,7 +45,7 @@ export async function stop(v: View) {
 export async function restart(v: View) {
   const text = v.updates
     ? '会先停止再启动，这段时间请求会失败。\n更换版本请使用“更新”页，那里可以先启动新版再切换访问。'
-    : '会先停止再启动，服务会短暂中断。'
+    : '会先停止再启动，服务会短暂中断。更换版本请使用“更新”页。'
   if (!(await confirm(`重启 ${v.name}？`, text, '重启'))) return
   if (!valid('restart', v)) return
   await send(v, () => post(path(v) + '/restart'), `正在重启 ${v.name}`)
@@ -55,11 +55,11 @@ export async function kill(v: View, old = false) {
   const target = killTarget(v, old)
   if (!target) return say('无法确认要结束的进程，请检查项目状态', true)
   const what = old ? '待退出版本' : v.name
-  const text = `将立即结束进程 ${target.pid} 和它启动的子进程，未保存的数据可能丢失。${old ? '' : '\n结束后不会自动重启。'}`
+  const text = killMessage(v, target.pid, old)
   if (!(await confirm(`强制结束 ${what}？`, text, '强制结束', true))) return
   const latest = snap.value?.projects.find(p => p.id === v.id)
   const current = latest && killTarget(latest, old)
-  if (!current || current.pid !== target.pid || current.started !== target.started) {
+  if (!latest || !current || current.pid !== target.pid || current.started !== target.started || killMessage(latest, current.pid, old) !== text) {
     return say('项目进程已变更，请重新确认后操作', true)
   }
   await send(v, () => post(path(v) + (old ? '/kill-old' : '/kill'), target.started ? target : undefined), '已强制结束')

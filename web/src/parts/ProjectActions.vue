@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import type { View } from '../api'
 import { go, offline, route, session } from '../state'
-import { projectControls } from '../projectControls'
+import { projectControls, supportsReleases } from '../projectControls'
 import * as A from '../actions'
 
 const props = defineProps<{ v: View; compact?: boolean; settings?: boolean }>()
@@ -29,7 +29,7 @@ async function remove() {
     </div>
     <div v-if="compact" class="project-links">
       <a :href="`#/p/${v.id}/logs`">日志</a>
-      <a v-if="v.updates" :href="`#/p/${v.id}/update`">更新</a>
+      <a v-if="supportsReleases(v)" :href="`#/p/${v.id}/update`">更新</a>
       <a v-if="controls.edit" :href="`#/p/${v.id}/settings`">编辑</a>
       <button v-if="controls.remove" class="link danger" :disabled="pending" @click="remove">移除</button>
     </div>
