@@ -9,7 +9,8 @@ out=build/packages
 mkdir -p "$out"
 
 # Only include named files. A local build directory can contain runtime data.
-set -- README.md README.zh-CN.md LICENSE THIRD_PARTY_NOTICES.md
+set -- README.md README.zh-CN.md LICENSE THIRD_PARTY_NOTICES.md \
+  docs/smooth-update-spec.md docs/lpanel-integration.md docs/AI-INTEGRATION.md
 git archive --format=zip --output="$out/$prefix-windows-amd64.zip" --add-file=build/LPanel.exe HEAD "$@"
 tar -czf "$out/$prefix-linux-amd64.tar.gz" "$@" -C build LPanel
 tar -czf "$out/$prefix-linux-arm64.tar.gz" "$@" -C build LPanel-arm64

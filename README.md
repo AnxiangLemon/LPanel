@@ -147,6 +147,12 @@ Both kinds of website are checked by requesting `/` and expecting HTTP 200. If t
 
 ## Zero-downtime updates
 
+The following guides are in Chinese.
+
+- **Adapting a project with AI?** Give your coding assistant the [standalone AI instructions](docs/AI-INTEGRATION.md). Include the [LPanel setup guide](docs/lpanel-integration.md) if you also want a panel configuration.
+- **Building or reviewing an app?** Use the [application requirements](docs/smooth-update-spec.md) to check port selection, readiness, graceful shutdown and compatibility between versions.
+- **Ready to deploy?** Follow the [LPanel setup guide](docs/lpanel-integration.md) for the web form, a complete `projects.toml` example and first deployment steps.
+
 ### Releasing a version
 
 1. Open the project's **更新** (Update) page and check the server's OS and architecture. Choose a single program file, ZIP, 7z, `.tar.gz` or `.tgz` (2 GiB per upload, 4 GiB of extracted files), add an optional note and click **上传** (Upload). A single file takes the registered program name. Use an unencrypted, single-volume archive with the program at its root or in its only top-level folder. The panel prefers the registered filename and can rename a single candidate automatically. If the archive contains multiple candidates, give the main program its registered name before packaging.
@@ -168,7 +174,7 @@ The port clients use (for example 8080) is held by the traffic gate, while the p
 3. New requests go to the new version. With the default page check, the panel then confirms through the public port that the new version is the one answering.
 4. Once the old version has finished its HTTP requests, or the wait limit is reached, the panel asks it to exit.
 
-If a check fails before the switch, the old version simply keeps serving. If the confirmation after the switch fails, the panel sends new requests back to the old version, which is still running, and the new one still gets time to finish what it accepted.
+If a check fails before the switch, the old version keeps serving. If confirmation fails after the switch, the panel tries to send new requests back to the old version while it is still running. If that succeeds, the new version gets time to finish requests it already accepted.
 
 - **Changing Redis instances or databases.** Save the application's new connection settings, click **清除** (Clear) under **更新 → 数据标识** (Update → Data marker), then restart the project or switch versions. Clearing the marker leaves the current process connected and prevents its checks from restoring the marker, even after a panel restart. The next launch omits `args_if_saved`. LPanel records the marker returned by the new process once its check passes and, for a rolling update, the switch succeeds.
 - **Large uploads or downloads:** under **设置 → 平滑更新 → 等待请求完成** (Settings → Rollout → Wait for requests) pick 30 s (default), 2 min or 5 min, or enter 1–3600 s. Both directions of a switch share this limit. A version is asked to exit as soon as its requests finish; longer requests may still be cut off. For slow-starting versions, change **高级选项 → 新版启动时限** (Advanced → Start limit) instead. Neither change needs a restart; both apply from the next update.
@@ -190,7 +196,7 @@ Check the sync result on the **更新** page before launching the standalone cop
 
 ### Example configuration
 
-Skip this if you add projects from the web page. After editing `projects.toml` by hand, restart the panel. This example assumes the site accepts `--port` and its home page returns 200 without a login.
+Skip this if you add projects from the web page. After editing `projects.toml` by hand, restart the panel. This example assumes the site accepts `--port` and its home page requires no login and returns 200 only when the site is ready. If your readiness endpoint is `/ready`, change `path` below to `"/ready"`.
 
 ```toml
 [[project]]
