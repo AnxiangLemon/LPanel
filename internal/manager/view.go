@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"strconv"
 	"time"
 
 	"lpanel/internal/config"
@@ -9,10 +10,32 @@ import (
 
 // Snapshot is pushed to every open browser.
 type Snapshot struct {
-	Now      int64        `json:"now"`
-	System   *SystemView  `json:"system"`
-	Projects []View       `json:"projects"`
-	Gate     *gate.Status `json:"gate"`
+	Now      int64       `json:"now"`
+	System   *SystemView `json:"system"`
+	Projects []View      `json:"projects"`
+	Gate     *GateView   `json:"gate"`
+}
+
+type GateView struct {
+	Version       string             `json:"version"`
+	UpdateVersion string             `json:"update_version,omitempty"`
+	PID           int                `json:"pid"`
+	Routes        []gate.RouteStatus `json:"routes"`
+}
+
+func gateView(st *gate.Status) *GateView {
+	if st == nil {
+		return nil
+	}
+	v := &GateView{Version: st.Version, PID: st.PID, Routes: st.Routes}
+	running, exact := st.Revision()
+	if exact {
+		v.Version = strconv.Itoa(running)
+	}
+	if running > 0 && running < gate.Version {
+		v.UpdateVersion = strconv.Itoa(gate.Version)
+	}
+	return v
 }
 
 type View struct {
@@ -82,7 +105,7 @@ func ms(t time.Time) int64 {
 
 func (m *Manager) Snapshot() Snapshot {
 	m.mu.Lock()
-	s := Snapshot{Now: time.Now().UnixMilli(), System: m.system, Gate: m.gateInfo, Projects: []View{}}
+	s := Snapshot{Now: time.Now().UnixMilli(), System: m.system, Gate: gateView(m.gateInfo), Projects: []View{}}
 	units := m.units
 	m.mu.Unlock()
 	for _, u := range units {

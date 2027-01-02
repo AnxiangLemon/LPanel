@@ -162,9 +162,8 @@ func servePanel(ctx context.Context, dir string, cfg *config.Panel, lg *log.Logg
 	if asService && service.Installed(service.GateName) {
 		gs = service.Gate{}
 	}
-	if err := manager.InstallGate(gatePath(dir)); err != nil {
-		lg.Printf("准备流量入口程序：%v", err)
-	}
+	// The manager installs the gate just before starting it. Leave a running
+	// gate's executable alone when only the panel is restarted.
 	m, err := manager.New(dir, version, cfg, gs, lg)
 	if err != nil {
 		return err
@@ -248,12 +247,12 @@ func runGate(dir string) error {
 	defer lock.Close()
 	lg := logger(dir, "gate.log", 10<<20, 3)
 	run := func(ctx context.Context) error {
-		g, err := gate.New(data, version, lg)
+		g, err := gate.New(data, lg)
 		if err != nil {
 			lg.Printf("流量入口无法启动：%v", err)
 			return err
 		}
-		lg.Printf("流量入口 %s 已启动", version)
+		lg.Printf("流量入口 v%d 已启动", gate.Version)
 		err = g.Serve(ctx, data)
 		lg.Printf("流量入口已退出 %v", errText(err))
 		return err

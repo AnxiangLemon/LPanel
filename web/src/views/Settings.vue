@@ -50,7 +50,7 @@ async function change() {
 async function restartGate() {
   if (restarting.value || !snap.value?.gate) return
   const pid = snap.value.gate.pid
-  if (!(await confirm('重启流量入口？', '所有启用平滑更新的项目，入口端口会中断约 1 秒，已连接的 WebSocket 会断开；被管理的业务程序本身不会重启。一般只在升级面板后需要。', '重启'))) return
+  if (!(await confirm('重启流量入口？', '所有启用平滑更新的项目，入口端口会中断约 1 秒，已连接的 WebSocket 会断开。被管理的业务程序本身不会重启。', '重启'))) return
   if (offline.value || snap.value?.gate?.pid !== pid) return say('流量入口状态已变化，请重新确认。', true)
   restarting.value = true
   try { await act(() => post('gate/restart'), '流量入口已重启') }
@@ -110,9 +110,9 @@ async function restartGate() {
         <span v-else class="st off">未运行</span>
       </div>
       <template v-if="snap?.gate">
-        <p class="sub" style="margin-top:6px">PID {{ snap.gate.pid }} · {{ ver(snap.gate.version) }}</p>
-        <p v-if="s && snap.gate.version !== s.version" class="note warn" style="margin:12px 0 0;font-size:13.5px">
-          流量入口还是 {{ ver(snap.gate.version) }}，面板已升级到 {{ ver(s.version) }}。可以在访问少的时候点下面的“重启流量入口”同步版本。
+        <p class="sub" style="margin-top:6px">PID {{ snap.gate.pid }}<template v-if="snap.gate.version"> · {{ ver(snap.gate.version) }}</template></p>
+        <p v-if="snap.gate.update_version" class="note warn" style="margin:12px 0 0;font-size:13.5px">
+          流量入口可升级到 {{ ver(snap.gate.update_version) }}。建议在访问量较低时点击“重启流量入口”。
         </p>
         <ul class="feed">
           <li v-for="r in snap.gate.routes" :key="r.id">

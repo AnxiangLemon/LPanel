@@ -261,7 +261,7 @@ Nginx 在另一台机器上时，在 `config.toml` 中加上它的地址，然�
 trusted_proxies = ["127.0.0.1", "::1", "10.0.0.5"]   # 填 [] 表示都不信任
 ```
 
-面板重启后会把新列表交给正在运行的入口，不中断访问。若「设置」页提示入口版本落后，旧入口还不认识这项设置，需要先重启流量入口。
+面板重启后会把新列表交给正在运行的入口，不中断访问。流量入口从 v2 开始支持可信代理。若入口仍为 v1，请先在访问较少时重启流量入口，再重启面板下发可信代理列表。
 
 > [!WARNING]
 > 本机若运行着 frp 等内网穿透并直接转发到访问端口，外部访客也会显示为本机，此时应把 `trusted_proxies` 改为 `[]`，或让穿透改为转发到 Nginx。
@@ -306,7 +306,9 @@ D:\LPanel\LPanel.exe service restart
 
 Linux 服务使用 `sudo /opt/lpanel/LPanel service stop` 和 `sudo /opt/lpanel/LPanel service start`。替换后确认新文件仍有执行权限。
 
-流量入口独立运行。若「设置」页提示入口版本落后，在访问较少时点「重启流量入口」。重启会短暂中断访问，已有连接也可能断开。
+流量入口独立运行，有自己的版本号。只升级面板时无需重启入口。只有随面板提供的入口版本高于运行版本时，「设置」页才会提示更新。请在访问较少时点「重启流量入口」，重启会短暂中断访问，已有连接也可能断开。
+
+升级后请刷新已打开的设置页。旧入口若只上报开发构建号，且无法确认具体的入口版本，页面会保留原构建号。
 
 ## 常见问题
 
@@ -329,6 +331,8 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -Version 0.0.2
 Ubuntu 上用 `sh scripts/build.sh 0.0.2`。产物在 `build/` 目录，分别为 `LPanel.exe`（Windows）和 `LPanel`（Linux）。
 
 需要 Linux ARM64 版本时，Windows 上加 `-Arm64`，Ubuntu 上用 `ARM64=1 sh scripts/build.sh 0.0.2`，会多出 `LPanel-arm64`。
+
+构建参数只设置面板版本。仅当改动需要替换运行中的流量入口时，才递增 [`internal/gate/version.go`](internal/gate/version.go) 里的 `Version`。旧构建对应的入口版本保持不变。
 
 ## 验证情况
 

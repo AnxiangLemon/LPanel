@@ -17,7 +17,7 @@ export interface View {
 }
 export interface SystemView { cpu: number; mem_used: number; mem_total: number; disk_used: number; disk_total: number; net_in: number; net_out: number }
 export interface GateRoute { id: string; listen: string; target: string; inflight: number; upgraded: number; error?: string }
-export interface GateStatus { version: string; pid: number; routes: GateRoute[] }
+export interface GateStatus { version: string; update_version?: string; pid: number; routes: GateRoute[] }
 export interface Snapshot { now: number; system: SystemView | null; projects: View[]; gate: GateStatus | null }
 export interface Session { setup: boolean; local: boolean; authed: boolean; can_change?: boolean; version?: string; platform?: string }
 export interface Point { t: number; cpu: number; mem: number }

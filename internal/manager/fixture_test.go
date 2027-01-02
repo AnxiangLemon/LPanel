@@ -32,7 +32,7 @@ func TestMain(m *testing.M) {
 		os.Exit(process.RunInterrupt(os.Args[2]))
 	}
 	if len(os.Args) > 3 && os.Args[1] == "gate" {
-		g, err := gate.New(filepath.Join(os.Args[3], "data"), "test", log.New(io.Discard, "", 0))
+		g, err := gate.New(filepath.Join(os.Args[3], "data"), log.New(io.Discard, "", 0))
 		if err == nil {
 			err = g.Serve(context.Background(), filepath.Join(os.Args[3], "data"))
 		}

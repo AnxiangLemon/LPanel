@@ -86,10 +86,9 @@ type route struct {
 // Gate owns all routes. Its state file is written before a change takes
 // effect, so a restart always resumes what was last confirmed.
 type Gate struct {
-	version string
-	path    string
-	token   string
-	log     *log.Logger
+	path  string
+	token string
+	log   *log.Logger
 
 	mu     sync.Mutex
 	routes map[string]*route
@@ -97,12 +96,12 @@ type Gate struct {
 	once   sync.Once
 }
 
-func New(dataDir, version string, lg *log.Logger) (*Gate, error) {
+func New(dataDir string, lg *log.Logger) (*Gate, error) {
 	token, err := loadToken(dataDir)
 	if err != nil {
 		return nil, err
 	}
-	g := &Gate{version: version, path: filepath.Join(dataDir, "gate-routes.json"), token: token, log: lg, routes: map[string]*route{}, done: make(chan struct{})}
+	g := &Gate{path: filepath.Join(dataDir, "gate-routes.json"), token: token, log: lg, routes: map[string]*route{}, done: make(chan struct{})}
 	var saved []Route
 	if err := store.ReadJSON(g.path, &saved); err != nil {
 		return nil, fmt.Errorf("读取路由文件：%w", err)
@@ -425,7 +424,7 @@ func (g *Gate) save(put Route, del string) error {
 func (g *Gate) Status() Status {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	s := Status{Version: g.version, PID: os.Getpid(), Routes: []RouteStatus{}}
+	s := Status{Version: fmt.Sprintf("gate-%d", Version), PID: os.Getpid(), Routes: []RouteStatus{}}
 	for _, r := range g.routes {
 		r.mu.Lock()
 		rs := RouteStatus{Route: r.conf, Error: r.err, Old: []Load{}}

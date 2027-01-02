@@ -27,7 +27,7 @@ type fixture struct {
 
 func startGate(t *testing.T, dir string) *fixture {
 	t.Helper()
-	g, err := New(dir, "test", log.New(io.Discard, "", 0))
+	g, err := New(dir, log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,6 +63,17 @@ func startGate(t *testing.T, dir string) *fixture {
 	}
 	t.Cleanup(stop)
 	return &fixture{dir, c, stop}
+}
+
+func TestGateVersion(t *testing.T) {
+	f := startGate(t, t.TempDir())
+	st, err := f.client.Status(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, exact := st.Revision(); !exact || n != Version || st.Version != fmt.Sprintf("gate-%d", Version) {
+		t.Fatalf("reported %q, want gate revision %d", st.Version, Version)
+	}
 }
 
 func freePort(t *testing.T) int {

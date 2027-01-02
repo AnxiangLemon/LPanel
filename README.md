@@ -265,7 +265,7 @@ If Nginx runs on another machine, add its address to `config.toml` and restart t
 trusted_proxies = ["127.0.0.1", "::1", "10.0.0.5"]   # [] trusts nobody
 ```
 
-The restarted panel hands the new list to the running gate without interrupting traffic. If the settings page says the gate is out of date, restart the gate first — an older gate does not know this setting.
+The restarted panel hands the new list to the running gate without interrupting traffic. Trusted proxies require gate v2 or later. If the gate is still on v1, restart the gate when traffic is low, then restart the panel to apply the proxy list.
 
 > [!WARNING]
 > If a tunnel such as frp runs on the same machine and forwards straight to the public port, outside visitors also appear to come from the local machine. In that case set `trusted_proxies = []`, or have the tunnel forward to Nginx instead.
@@ -306,7 +306,9 @@ D:\LPanel\LPanel.exe service restart
 
 On Linux use `sudo /opt/lpanel/LPanel service stop` and `sudo /opt/lpanel/LPanel service start`, and make sure the new file is still executable.
 
-The gate runs on its own. If the settings page says it is out of date, click **重启流量入口** (Restart gate) when traffic is low. This briefly interrupts access and may drop open connections.
+The gate runs independently and has its own version. A panel-only upgrade requires no gate restart. Settings prompts you only when the bundled gate is newer than the running one. If prompted, click **重启流量入口** (Restart gate) when traffic is low. This briefly interrupts access and may drop open connections.
+
+Refresh any open Settings tabs after upgrading. If the panel cannot identify the exact version of an older development gate, it displays the original build label.
 
 ## FAQ
 
@@ -352,6 +354,8 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -Version 0.0.2
 ```
 
 On Ubuntu: `sh scripts/build.sh 0.0.2`. Output goes to `build/`: `LPanel.exe` (Windows) and `LPanel` (Linux). For Linux ARM64 add `-Arm64` on Windows, or use `ARM64=1 sh scripts/build.sh 0.0.2` on Ubuntu, to also get `LPanel-arm64`.
+
+The build argument sets the panel version. Increment `Version` in [`internal/gate/version.go`](internal/gate/version.go) only when a change requires replacing the running gate. Keep the gate versions assigned to legacy builds fixed.
 
 The build scripts do not run tests. To test:
 
